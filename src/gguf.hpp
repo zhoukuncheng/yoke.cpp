@@ -255,8 +255,13 @@ public:
         else if (cp < 0x800) {
             s.push_back((char)(0xC0 | (cp >> 6)));
             s.push_back((char)(0x80 | (cp & 0x3F)));
-        } else {
+        } else if (cp < 0x10000) {
             s.push_back((char)(0xE0 | (cp >> 12)));
+            s.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            s.push_back((char)(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0x10FFFF) {
+            s.push_back((char)(0xF0 | (cp >> 18)));
+            s.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
             s.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
             s.push_back((char)(0x80 | (cp & 0x3F)));
         }
@@ -335,7 +340,7 @@ public:
             while (i < text.size()) {
                 size_t j = i;
                 if (text[j] == '\n' || text[j] == '\r') {
-                    j++;
+                    while (j < text.size() && (text[j] == '\n' || text[j] == '\r')) j++;
                 } else {
                     if (text[j] == ' ') j++;
                     if (j < text.size()) {

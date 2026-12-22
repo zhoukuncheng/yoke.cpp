@@ -16,6 +16,7 @@
 #include <mutex>
 #include <sstream>
 #include <algorithm>
+#include <random>
 #include "engine_base.hpp"
 
 namespace yoke {
@@ -75,6 +76,14 @@ inline bool parse_string(const std::string& s, size_t& p, std::string& out) {
                     if (p + 4 <= s.size()) {
                         uint32_t cp = (uint32_t)std::strtoul(s.substr(p, 4).c_str(), nullptr, 16);
                         p += 4;
+                        // Handle UTF-16 surrogate pairs (e.g. emojis \uD83D\uDE00)
+                        if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= s.size() && s[p] == '\\' && s[p + 1] == 'u') {
+                            uint32_t lo = (uint32_t)std::strtoul(s.substr(p + 2, 4).c_str(), nullptr, 16);
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                                p += 6;
+                            }
+                        }
                         out += Tokenizer::cp_to_utf8(cp);
                     }
                     break;
@@ -157,6 +166,45 @@ struct ChatMessage {
     std::string content;
 };
 
+inline bool get_content_text(const std::string& s, size_t beg, size_t end, const std::string& key, std::string& out) {
+    size_t vp = 0;
+    if (!find_key_value(s, beg, end, key, vp)) return false;
+    skip_ws(s, vp);
+    if (vp >= end) return false;
+    if (s[vp] == '"') {
+        return parse_string(s, vp, out);
+    }
+    if (s[vp] == '[') {
+        // OpenAI multimodal content-parts array: [{"type":"text","text":"..."}, ...]
+        out.clear();
+        ++vp;
+        while (vp < end) {
+            skip_ws(s, vp);
+            if (vp >= end || s[vp] == ']') break;
+            if (s[vp] == ',') { ++vp; continue; }
+            if (s[vp] == '{') {
+                size_t pb = vp;
+                int d = 1;
+                ++vp;
+                while (vp < end && d > 0) {
+                    if (s[vp] == '"') { std::string dummy; parse_string(s, vp, dummy); continue; }
+                    if (s[vp] == '{') d++;
+                    else if (s[vp] == '}') d--;
+                    ++vp;
+                }
+                std::string part_txt;
+                if (get_string(s, pb, vp, "text", part_txt)) {
+                    out += part_txt;
+                }
+            } else {
+                ++vp;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 inline std::vector<ChatMessage> parse_messages(const std::string& s) {
     std::vector<ChatMessage> msgs;
     size_t vp = 0;
@@ -181,7 +229,7 @@ inline std::vector<ChatMessage> parse_messages(const std::string& s) {
         size_t obj_end = vp;
         ChatMessage m;
         get_string(s, obj_beg, obj_end, "role", m.role);
-        get_string(s, obj_beg, obj_end, "content", m.content);
+        get_content_text(s, obj_beg, obj_end, "content", m.content);
         if (!m.role.empty() || !m.content.empty()) msgs.push_back(std::move(m));
     }
     return msgs;
@@ -212,6 +260,148 @@ inline std::vector<std::string> parse_stop(const std::string& s) {
 
 } // namespace json
 
+// Streaming & non-streaming reasoning/thinking channel parser (matches llama-server behavior!):
+//   - Gemma 4: `<|channel>thought\n...<channel|>` -> stripped if empty, or routed to `reasoning_content`
+//   - Qwen3.5/3.6: `<think>\n...\n</think>` -> stripped if empty, or routed to `reasoning_content`
+class ThinkStreamParser {
+public:
+    enum class Mode { NONE, GEMMA4, QWEN };
+    enum class State { INIT, IN_HEADER, IN_THINK, AFTER_THINK_WS, IN_CONTENT };
+
+    Mode mode = Mode::NONE;
+    State state = State::IN_CONTENT;
+    std::string open_tag;
+    std::string close_tag;
+    std::string buf;
+    bool reasoning_started = false;
+
+    explicit ThinkStreamParser(const std::string& arch) {
+        if (arch == "gemma4") {
+            mode = Mode::GEMMA4;
+            open_tag = "<|channel>";
+            close_tag = "<channel|>";
+            state = State::INIT;
+        } else if (arch == "qwen35" || arch == "qwen35moe") {
+            mode = Mode::QWEN;
+            open_tag = "<think>";
+            close_tag = "</think>";
+            state = State::INIT;
+        }
+    }
+
+    static size_t partial_suffix_len(const std::string& s, const std::string& tag) {
+        size_t max_k = std::min(s.size(), tag.size() - 1);
+        for (size_t k = max_k; k >= 1; --k) {
+            if (s.compare(s.size() - k, k, tag, 0, k) == 0) return k;
+        }
+        return 0;
+    }
+
+    void emit_reasoning(const std::string& s, std::string& out_reasoning) {
+        if (s.empty()) return;
+        size_t start = 0;
+        if (!reasoning_started) {
+            while (start < s.size() && (s[start] == '\n' || s[start] == '\r')) ++start;
+            if (start == s.size()) return;
+            reasoning_started = true;
+        }
+        out_reasoning.append(s, start, s.size() - start);
+    }
+
+    void feed(const std::string& piece, std::string& out_reasoning, std::string& out_content) {
+        if (mode == Mode::NONE) {
+            out_content += piece;
+            return;
+        }
+        buf += piece;
+        bool progress = true;
+        while (progress && !buf.empty()) {
+            progress = false;
+            if (state == State::INIT) {
+                if (buf.size() < open_tag.size()) {
+                    if (open_tag.compare(0, buf.size(), buf) == 0) break; // wait for more
+                    state = State::IN_CONTENT;
+                    progress = true;
+                } else if (buf.compare(0, open_tag.size(), open_tag) == 0) {
+                    buf.erase(0, open_tag.size());
+                    state = (mode == Mode::GEMMA4) ? State::IN_HEADER : State::IN_THINK;
+                    reasoning_started = false;
+                    progress = true;
+                } else {
+                    state = State::IN_CONTENT;
+                    progress = true;
+                }
+            } else if (state == State::IN_HEADER) {
+                // Gemma 4 emits "thought\n" right after "<|channel>"
+                size_t nl = buf.find('\n');
+                size_t cl = buf.find(close_tag);
+                if (cl != std::string::npos && (nl == std::string::npos || cl < nl)) {
+                    buf.erase(0, cl + close_tag.size());
+                    state = State::AFTER_THINK_WS;
+                    progress = true;
+                } else if (nl != std::string::npos) {
+                    buf.erase(0, nl + 1);
+                    state = State::IN_THINK;
+                    progress = true;
+                } else if (buf.size() > 32) {
+                    // Unexpected header without newline; fall through to IN_THINK
+                    state = State::IN_THINK;
+                    progress = true;
+                }
+            } else if (state == State::IN_THINK) {
+                size_t cl = buf.find(close_tag);
+                if (cl != std::string::npos) {
+                    emit_reasoning(buf.substr(0, cl), out_reasoning);
+                    buf.erase(0, cl + close_tag.size());
+                    state = State::AFTER_THINK_WS;
+                    progress = true;
+                } else {
+                    size_t hold = partial_suffix_len(buf, close_tag);
+                    if (buf.size() > hold) {
+                        emit_reasoning(buf.substr(0, buf.size() - hold), out_reasoning);
+                        buf.erase(0, buf.size() - hold);
+                    }
+                }
+            } else if (state == State::AFTER_THINK_WS) {
+                // Trim leading newlines directly following </think> or <channel|>
+                size_t i = 0;
+                while (i < buf.size() && (buf[i] == '\n' || buf[i] == '\r')) ++i;
+                if (i > 0) buf.erase(0, i);
+                if (!buf.empty()) {
+                    state = State::IN_CONTENT;
+                    progress = true;
+                }
+            } else { // IN_CONTENT
+                // Also catch any unexpected subsequent thinking channel block mid-stream
+                size_t op = buf.find(open_tag);
+                if (op != std::string::npos) {
+                    out_content.append(buf, 0, op);
+                    buf.erase(0, op + open_tag.size());
+                    state = (mode == Mode::GEMMA4) ? State::IN_HEADER : State::IN_THINK;
+                    reasoning_started = false;
+                    progress = true;
+                    continue;
+                }
+                size_t hold = partial_suffix_len(buf, open_tag);
+                if (buf.size() > hold) {
+                    out_content.append(buf, 0, buf.size() - hold);
+                    buf.erase(0, buf.size() - hold);
+                }
+            }
+        }
+    }
+
+    void flush(std::string& out_reasoning, std::string& out_content) {
+        if (buf.empty()) return;
+        if (state == State::IN_THINK) {
+            emit_reasoning(buf, out_reasoning);
+        } else if (state == State::INIT || state == State::IN_CONTENT) {
+            out_content += buf;
+        }
+        buf.clear();
+    }
+};
+
 class OpenAIServer {
 public:
     EngineBase* eng = nullptr;
@@ -220,25 +410,80 @@ public:
 
     explicit OpenAIServer(EngineBase* engine) : eng(engine) {}
 
-    std::string format_chat_prompt(const std::vector<json::ChatMessage>& msgs) const {
+    static std::string strip_gemma4_thinking(const std::string& text) {
+        std::string res;
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t op = text.find("<|channel>", pos);
+            if (op == std::string::npos) {
+                res.append(text, pos, text.size() - pos);
+                break;
+            }
+            res.append(text, pos, op - pos);
+            size_t cl = text.find("<channel|>", op + 10);
+            if (cl == std::string::npos) break;
+            pos = cl + 10;
+        }
+        size_t b = 0;
+        while (b < res.size() && (res[b] == ' ' || res[b] == '\t' || res[b] == '\r' || res[b] == '\n')) ++b;
+        size_t e = res.size();
+        while (e > b && (res[e - 1] == ' ' || res[e - 1] == '\t' || res[e - 1] == '\r' || res[e - 1] == '\n')) --e;
+        return res.substr(b, e - b);
+    }
+
+    static std::string strip_qwen_thinking(const std::string& text) {
+        size_t cl = text.find("</think>");
+        if (cl == std::string::npos) return text;
+        size_t b = cl + 8;
+        while (b < text.size() && (text[b] == '\r' || text[b] == '\n' || text[b] == ' ')) ++b;
+        return text.substr(b);
+    }
+
+    std::string format_chat_prompt(const std::vector<json::ChatMessage>& msgs, bool enable_thinking) const {
         const auto& cfg = eng->config();
         const auto& tok = eng->tokenizer();
         std::string out;
+        bool last_is_assistant = (!msgs.empty() && msgs.back().role == "assistant");
+
         if (cfg.arch == "gemma4") {
             bool has_g4_turn = (tok.token_to_id.count("<|turn>") > 0);
             std::string sot = has_g4_turn ? "<|turn>" : "<start_of_turn>";
             std::string eot = has_g4_turn ? "<turn|>" : "<end_of_turn>";
-            for (const auto& m : msgs) {
-                std::string role = (m.role == "assistant") ? "model" : m.role;
-                out += sot + role + "\n" + m.content + eot + "\n";
+
+            size_t start_idx = 0;
+            bool has_sys = (!msgs.empty() && (msgs[0].role == "system" || msgs[0].role == "developer"));
+            if (enable_thinking || has_sys) {
+                out += sot + "system\n";
+                if (enable_thinking) out += "<|think|>\n";
+                if (has_sys) {
+                    out += msgs[0].content;
+                    start_idx = 1;
+                }
+                out += eot + "\n";
             }
-            out += sot + "model\n";
+
+            for (size_t i = start_idx; i < msgs.size(); ++i) {
+                const auto& m = msgs[i];
+                std::string role = (m.role == "assistant") ? "model" : m.role;
+                bool is_last_cont = (last_is_assistant && i + 1 == msgs.size());
+                std::string content = (role == "model" && !is_last_cont) ? strip_gemma4_thinking(m.content) : m.content;
+                out += sot + role + "\n" + content;
+                if (!is_last_cont) out += eot + "\n";
+            }
+            if (!last_is_assistant) out += sot + "model\n";
         } else {
             // Qwen3 / Qwen3.5 / Qwen3.6 ChatML format
-            for (const auto& m : msgs) {
-                out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+            for (size_t i = 0; i < msgs.size(); ++i) {
+                const auto& m = msgs[i];
+                bool is_last_cont = (last_is_assistant && i + 1 == msgs.size());
+                std::string content = (m.role == "assistant" && !is_last_cont) ? strip_qwen_thinking(m.content) : m.content;
+                out += "<|im_start|>" + m.role + "\n" + content;
+                if (!is_last_cont) out += "<|im_end|>\n";
             }
-            out += "<|im_start|>assistant\n";
+            if (!last_is_assistant) {
+                out += "<|im_start|>assistant\n";
+                if (!enable_thinking) out += "<think>\n\n</think>\n\n";
+            }
         }
         return out;
     }
@@ -267,11 +512,32 @@ public:
         send_all(sock, resp.data(), resp.size());
     }
 
+    static bool decode_chunked_body(const std::string& raw_body, std::string& decoded, bool& complete) {
+        decoded.clear();
+        complete = false;
+        size_t p = 0;
+        while (p < raw_body.size()) {
+            size_t crlf = raw_body.find("\r\n", p);
+            if (crlf == std::string::npos) return true; // need more bytes
+            size_t chunk_sz = (size_t)std::strtoull(raw_body.c_str() + p, nullptr, 16);
+            p = crlf + 2;
+            if (chunk_sz == 0) {
+                complete = true;
+                return true;
+            }
+            if (p + chunk_sz + 2 > raw_body.size()) return true; // need more bytes
+            decoded.append(raw_body, p, chunk_sz);
+            p += chunk_sz + 2;
+        }
+        return true;
+    }
+
     static bool read_http_request(SOCKET sock, std::string& method, std::string& path, std::string& body) {
         std::string raw;
         char buf[8192];
         size_t header_end = std::string::npos;
         size_t content_len = 0;
+        bool is_chunked = false;
 
         while (true) {
             int n = ::recv(sock, buf, sizeof(buf), 0);
@@ -283,19 +549,40 @@ public:
                     std::string hdrs = raw.substr(0, header_end);
                     std::string low = hdrs;
                     std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-                    size_t cl = low.find("content-length:");
-                    if (cl != std::string::npos) {
-                        content_len = (size_t)std::strtoull(low.c_str() + cl + 15, nullptr, 10);
+                    if (low.find("transfer-encoding:") != std::string::npos && low.find("chunked") != std::string::npos) {
+                        is_chunked = true;
+                    } else {
+                        size_t cl = low.find("content-length:");
+                        if (cl != std::string::npos) {
+                            content_len = (size_t)std::strtoull(low.c_str() + cl + 15, nullptr, 10);
+                        }
                     }
-                    if (raw.size() >= header_end + 4 + content_len) break;
+                    if (!is_chunked && raw.size() >= header_end + 4 + content_len) break;
+                    if (is_chunked) {
+                        bool done = false;
+                        decode_chunked_body(raw.substr(header_end + 4), body, done);
+                        if (done) break;
+                    }
                 }
             } else {
-                if (raw.size() >= header_end + 4 + content_len) break;
+                if (!is_chunked && raw.size() >= header_end + 4 + content_len) break;
+                if (is_chunked) {
+                    bool done = false;
+                    decode_chunked_body(raw.substr(header_end + 4), body, done);
+                    if (done) break;
+                }
             }
             if (raw.size() > 16 * 1024 * 1024) break;
         }
         if (header_end == std::string::npos) return false;
-        if (raw.size() < header_end + 4 + content_len) return false;
+        if (!is_chunked) {
+            if (raw.size() < header_end + 4 + content_len) return false;
+            body = raw.substr(header_end + 4, content_len);
+        } else {
+            bool done = false;
+            decode_chunked_body(raw.substr(header_end + 4), body, done);
+            if (!done) return false;
+        }
 
         size_t sp1 = raw.find(' ');
         size_t sp2 = (sp1 != std::string::npos) ? raw.find(' ', sp1 + 1) : std::string::npos;
@@ -304,13 +591,33 @@ public:
         path   = raw.substr(sp1 + 1, sp2 - sp1 - 1);
         size_t qm = path.find('?');
         if (qm != std::string::npos) path.resize(qm);
-        body = raw.substr(header_end + 4, content_len);
         return true;
     }
 
     void handle_generation(SOCKET sock, const std::string& body, bool is_chat) {
         bool headers_sent = false;
         try {
+        double max_tok_d = -1.0, temp_d = 0.0, top_p_d = 0.95, top_k_d = 40.0, min_p_d = 0.05, rep_d = 1.0, seed_d = 0.0;
+        bool stream = false;
+        bool enable_thinking = (eng->config().arch != "gemma4"); // default: Qwen3.6 thinking on, Gemma 4 thinking off unless requested
+        bool has_max_tok = json::get_number(body, 0, body.size(), "max_tokens", max_tok_d);
+        if (json::get_number(body, 0, body.size(), "max_completion_tokens", max_tok_d)) has_max_tok = true;
+        json::get_number(body, 0, body.size(), "temperature", temp_d);
+        json::get_number(body, 0, body.size(), "top_p", top_p_d);
+        json::get_number(body, 0, body.size(), "top_k", top_k_d);
+        json::get_number(body, 0, body.size(), "min_p", min_p_d);
+        json::get_number(body, 0, body.size(), "repeat_penalty", rep_d);
+        bool has_seed = json::get_number(body, 0, body.size(), "seed", seed_d);
+        json::get_bool(body, 0, body.size(), "stream", stream);
+        json::get_bool(body, 0, body.size(), "enable_thinking", enable_thinking);
+        {
+            size_t kw_pos = 0;
+            if (json::find_key_value(body, 0, body.size(), "chat_template_kwargs", kw_pos)) {
+                json::get_bool(body, kw_pos, body.size(), "enable_thinking", enable_thinking);
+            }
+        }
+        auto stops = json::parse_stop(body);
+
         std::string prompt;
         if (is_chat) {
             auto msgs = json::parse_messages(body);
@@ -318,7 +625,7 @@ public:
                 send_json(sock, 400, "Bad Request", "{\"error\":{\"message\":\"Missing or empty messages\"}}");
                 return;
             }
-            prompt = format_chat_prompt(msgs);
+            prompt = format_chat_prompt(msgs, enable_thinking);
         } else {
             if (!json::get_string(body, 0, body.size(), "prompt", prompt)) {
                 send_json(sock, 400, "Bad Request", "{\"error\":{\"message\":\"Missing prompt\"}}");
@@ -326,27 +633,18 @@ public:
             }
         }
 
-        double max_tok_d = 256.0, temp_d = 0.0, top_p_d = 0.95, top_k_d = 40.0, min_p_d = 0.05, rep_d = 1.0, seed_d = 42.0;
-        bool stream = false;
-        json::get_number(body, 0, body.size(), "max_tokens", max_tok_d);
-        json::get_number(body, 0, body.size(), "max_completion_tokens", max_tok_d);
-        json::get_number(body, 0, body.size(), "temperature", temp_d);
-        json::get_number(body, 0, body.size(), "top_p", top_p_d);
-        json::get_number(body, 0, body.size(), "top_k", top_k_d);
-        json::get_number(body, 0, body.size(), "min_p", min_p_d);
-        json::get_number(body, 0, body.size(), "repeat_penalty", rep_d);
-        json::get_number(body, 0, body.size(), "seed", seed_d);
-        json::get_bool(body, 0, body.size(), "stream", stream);
-        auto stops = json::parse_stop(body);
-
-        int max_tokens = std::max(1, std::min(4096, (int)max_tok_d));
         SamplingParams sp;
         sp.temperature    = (float)temp_d;
         sp.top_p          = (float)top_p_d;
         sp.top_k          = (int)top_k_d;
         sp.min_p          = (float)min_p_d;
         sp.repeat_penalty = (float)rep_d;
-        sp.seed           = (uint32_t)seed_d;
+        if (has_seed) {
+            sp.seed = (uint32_t)seed_d;
+        } else {
+            std::random_device rd;
+            sp.seed = rd() ^ (uint32_t)std::chrono::steady_clock::now().time_since_epoch().count();
+        }
 
         std::lock_guard<std::mutex> lock(eng_mtx);
         const auto& cfg = eng->config();
@@ -364,7 +662,9 @@ public:
                       "{\"error\":{\"message\":\"Prompt token count exceeds configured context window (--ctx)\"}}");
             return;
         }
-        max_tokens = std::min(max_tokens, eng->max_ctx() - (int)prompt_toks.size());
+        int avail_ctx = eng->max_ctx() - (int)prompt_toks.size();
+        // OpenAI / llama-server convention: omitted, null, or <= 0 max_tokens generates up to context limit (EOS)!
+        int max_tokens = (has_max_tok && max_tok_d > 0.0) ? std::min(avail_ctx, std::max(1, (int)max_tok_d)) : avail_ctx;
         eng->reset_state();
 
         if (stream) {
@@ -376,6 +676,14 @@ public:
                 "Connection: close\r\n\r\n";
             if (!send_all(sock, hdr.data(), hdr.size())) return;
             headers_sent = true;
+            if (is_chat) {
+                std::ostringstream role_oss;
+                role_oss << "data: {\"id\":\"" << id_str << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+                         << created << ",\"model\":\"" << json::escape(model_id)
+                         << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
+                std::string rc = role_oss.str();
+                if (!send_all(sock, rc.data(), rc.size())) return;
+            }
         }
 
         Sampler sampler(sp.seed);
@@ -398,26 +706,37 @@ public:
             return (t == cfg.eos_id);
         };
 
-        std::string full_text;
+        std::string full_reasoning;
+        std::string full_content;
         std::string utf8_pending;
+        ThinkStreamParser think_parser(is_chat ? cfg.arch : "");
         std::string finish_reason = "length";
         int n_gen = 0;
         int pos = (int)prompt_toks.size();
 
-        auto emit_chunk = [&](const std::string& piece, const char* fin) -> bool {
+        auto emit_chunk = [&](const std::string& reasoning_piece, const std::string& content_piece, const char* fin) -> bool {
             if (!stream) return true;
+            if (reasoning_piece.empty() && content_piece.empty() && !fin) return true;
             std::ostringstream oss;
             if (is_chat) {
                 oss << "data: {\"id\":\"" << id_str << "\",\"object\":\"chat.completion.chunk\",\"created\":"
                     << created << ",\"model\":\"" << json::escape(model_id) << "\",\"choices\":[{\"index\":0,\"delta\":{";
-                if (!piece.empty()) oss << "\"content\":\"" << json::escape(piece) << "\"";
+                bool first_f = true;
+                if (!reasoning_piece.empty()) {
+                    oss << "\"reasoning_content\":\"" << json::escape(reasoning_piece) << "\"";
+                    first_f = false;
+                }
+                if (!content_piece.empty()) {
+                    if (!first_f) oss << ",";
+                    oss << "\"content\":\"" << json::escape(content_piece) << "\"";
+                }
                 oss << "},\"finish_reason\":";
                 if (fin) oss << "\"" << fin << "\""; else oss << "null";
                 oss << "}]}\n\n";
             } else {
                 oss << "data: {\"id\":\"" << id_str << "\",\"object\":\"text_completion\",\"created\":"
                     << created << ",\"model\":\"" << json::escape(model_id) << "\",\"choices\":[{\"index\":0,\"text\":\""
-                    << json::escape(piece) << "\",\"finish_reason\":";
+                    << json::escape(content_piece) << "\",\"finish_reason\":";
                 if (fin) oss << "\"" << fin << "\""; else oss << "null";
                 oss << "}]}\n\n";
             }
@@ -441,24 +760,40 @@ public:
             }
             history.push_back(next_tok);
             n_gen++;
-            std::string piece = tok.decode_token(next_tok);
-            full_text += piece;
+            std::string raw_piece = tok.decode_token(next_tok);
+            utf8_pending += raw_piece;
+            std::string ready_utf8 = utf8_take_complete(utf8_pending);
+            if (ready_utf8.empty()) continue;
+
+            std::string r_out, c_out;
+            think_parser.feed(ready_utf8, r_out, c_out);
+            full_reasoning += r_out;
+            full_content += c_out;
 
             bool hit_stop = false;
             for (const auto& st : stops) {
-                if (full_text.size() >= st.size() &&
-                    full_text.compare(full_text.size() - st.size(), st.size(), st) == 0) {
-                    full_text.resize(full_text.size() - st.size());
+                if (full_content.size() >= st.size() &&
+                    full_content.compare(full_content.size() - st.size(), st.size(), st) == 0) {
+                    full_content.resize(full_content.size() - st.size());
                     finish_reason = "stop";
                     hit_stop = true;
                     break;
                 }
             }
             if (hit_stop) break;
-            if (stream) {
-                utf8_pending += piece;
-                std::string ready = utf8_take_complete(utf8_pending);
-                if (!ready.empty() && !emit_chunk(ready, nullptr)) return;
+            if (stream && !emit_chunk(r_out, c_out, nullptr)) return;
+        }
+        {
+            std::string r_tail, c_tail;
+            if (!utf8_pending.empty()) {
+                think_parser.feed(utf8_pending, r_tail, c_tail);
+                utf8_pending.clear();
+            }
+            think_parser.flush(r_tail, c_tail);
+            full_reasoning += r_tail;
+            full_content += c_tail;
+            if (stream && (!r_tail.empty() || !c_tail.empty())) {
+                emit_chunk(r_tail, c_tail, nullptr);
             }
         }
         auto td1 = std::chrono::steady_clock::now();
@@ -467,17 +802,13 @@ public:
         double pp_tps = prompt_toks.size() / std::max(1e-6, prompt_ms / 1000.0);
         double tg_tps = dec_steps / std::max(1e-6, decode_ms / 1000.0);
 
-        std::printf("[Server #%llu] %s | prompt=%zu tok (%.1f tok/s) | gen=%d tok (%.1f tok/s) | stream=%s\n",
+        std::printf("[Server #%llu] %s | prompt=%zu tok (%.1f tok/s) | gen=%d tok (%.1f tok/s) | finish=%s | stream=%s\n",
                     (unsigned long long)req_id, is_chat ? "/v1/chat/completions" : "/v1/completions",
-                    prompt_toks.size(), pp_tps, n_gen, tg_tps, stream ? "true" : "false");
+                    prompt_toks.size(), pp_tps, n_gen, tg_tps, finish_reason.c_str(), stream ? "true" : "false");
         std::fflush(stdout);
 
         if (stream) {
-            if (!utf8_pending.empty()) {
-                emit_chunk(utf8_pending, nullptr);
-                utf8_pending.clear();
-            }
-            emit_chunk("", finish_reason.c_str());
+            emit_chunk("", "", finish_reason.c_str());
             const char* done = "data: [DONE]\n\n";
             send_all(sock, done, std::strlen(done));
             return;
@@ -488,7 +819,11 @@ public:
             oss << "{\"id\":\"" << id_str << "\",\"object\":\"chat.completion\",\"created\":" << created
                 << ",\"model\":\"" << json::escape(model_id) << "\","
                 << "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
-                << json::escape(full_text) << "\"},\"finish_reason\":\"" << finish_reason << "\"}],"
+                << json::escape(full_content) << "\"";
+            if (!full_reasoning.empty()) {
+                oss << ",\"reasoning_content\":\"" << json::escape(full_reasoning) << "\"";
+            }
+            oss << "},\"finish_reason\":\"" << finish_reason << "\"}],"
                 << "\"usage\":{\"prompt_tokens\":" << prompt_toks.size()
                 << ",\"completion_tokens\":" << n_gen
                 << ",\"total_tokens\":" << (prompt_toks.size() + n_gen) << "},"
@@ -501,7 +836,7 @@ public:
         } else {
             oss << "{\"id\":\"" << id_str << "\",\"object\":\"text_completion\",\"created\":" << created
                 << ",\"model\":\"" << json::escape(model_id) << "\","
-                << "\"choices\":[{\"index\":0,\"text\":\"" << json::escape(full_text)
+                << "\"choices\":[{\"index\":0,\"text\":\"" << json::escape(full_content)
                 << "\",\"finish_reason\":\"" << finish_reason << "\"}],"
                 << "\"usage\":{\"prompt_tokens\":" << prompt_toks.size()
                 << ",\"completion_tokens\":" << n_gen
