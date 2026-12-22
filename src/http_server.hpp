@@ -407,6 +407,7 @@ public:
     EngineBase* eng = nullptr;
     std::mutex eng_mtx;
     uint64_t req_counter = 0;
+    std::vector<int> kv_cached_tokens;
 
     explicit OpenAIServer(EngineBase* engine) : eng(engine) {}
 
@@ -665,7 +666,23 @@ public:
         int avail_ctx = eng->max_ctx() - (int)prompt_toks.size();
         // OpenAI / llama-server convention: omitted, null, or <= 0 max_tokens generates up to context limit (EOS)!
         int max_tokens = (has_max_tok && max_tok_d > 0.0) ? std::min(avail_ctx, std::max(1, (int)max_tok_d)) : avail_ctx;
-        eng->reset_state();
+
+        // Exact Prefix KV-Cache Reuse for pure KV-cache models (e.g. Gemma 4 -> near-instant multi-turn TTFT!)
+        int prefix_hit = 0;
+        if (cfg.arch == "gemma4" && !kv_cached_tokens.empty() && prompt_toks.size() > 1) {
+            int max_lcp = std::min((int)kv_cached_tokens.size(), (int)prompt_toks.size() - 1);
+            int lcp = 0;
+            while (lcp < max_lcp && kv_cached_tokens[lcp] == prompt_toks[lcp]) ++lcp;
+            int min_ring = std::min(eng->max_ctx(), cfg.sliding_window + 128);
+            if (lcp > 0 && (lcp == (int)kv_cached_tokens.size() || (int)kv_cached_tokens.size() <= min_ring)) {
+                prefix_hit = lcp;
+            }
+        }
+        if (prefix_hit == 0) {
+            eng->reset_state();
+            kv_cached_tokens.clear();
+        }
+        std::vector<int> eval_toks(prompt_toks.begin() + prefix_hit, prompt_toks.end());
 
         if (stream) {
             std::string hdr =
@@ -693,9 +710,9 @@ public:
         auto tp0 = std::chrono::steady_clock::now();
         int next_tok = 0;
         if (sp.temperature <= 0.0f && sp.repeat_penalty == 1.0f) {
-            next_tok = eng->prefill(prompt_toks, 0);
+            next_tok = eng->prefill(eval_toks, prefix_hit);
         } else {
-            eng->prefill_logits(prompt_toks, 0, logits);
+            eng->prefill_logits(eval_toks, prefix_hit, logits);
             next_tok = sampler.sample(logits, sp, history);
         }
         auto tp1 = std::chrono::steady_clock::now();
@@ -797,14 +814,17 @@ public:
             }
         }
         auto td1 = std::chrono::steady_clock::now();
+        if (cfg.arch == "gemma4") {
+            kv_cached_tokens.assign(history.begin(), history.begin() + std::min((int)history.size(), pos));
+        }
         double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
         int dec_steps = std::max(1, n_gen - 1);
-        double pp_tps = prompt_toks.size() / std::max(1e-6, prompt_ms / 1000.0);
+        double pp_tps = eval_toks.size() / std::max(1e-6, prompt_ms / 1000.0);
         double tg_tps = dec_steps / std::max(1e-6, decode_ms / 1000.0);
 
-        std::printf("[Server #%llu] %s | prompt=%zu tok (%.1f tok/s) | gen=%d tok (%.1f tok/s) | finish=%s | stream=%s\n",
+        std::printf("[Server #%llu] %s | prompt=%zu tok (cached=%d, eval=%zu @ %.1f tok/s) | gen=%d tok (%.1f tok/s) | finish=%s | stream=%s\n",
                     (unsigned long long)req_id, is_chat ? "/v1/chat/completions" : "/v1/completions",
-                    prompt_toks.size(), pp_tps, n_gen, tg_tps, finish_reason.c_str(), stream ? "true" : "false");
+                    prompt_toks.size(), prefix_hit, eval_toks.size(), pp_tps, n_gen, tg_tps, finish_reason.c_str(), stream ? "true" : "false");
         std::fflush(stdout);
 
         if (stream) {

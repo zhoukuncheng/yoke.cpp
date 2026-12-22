@@ -66,6 +66,7 @@ struct Qwen35Layer {
     cl_mem igpu_w_gate = nullptr;
     cl_mem igpu_w_up = nullptr;
     cl_mem igpu_w_down = nullptr;
+    HostSoAWeight ig_soa_gate, ig_soa_up, ig_soa_down;
 };
 
 struct SSMStateLayer {
@@ -133,6 +134,9 @@ public:
     CUdeviceptr d_lm_bval = 0;
     CUdeviceptr d_lm_bidx = 0;
     CUdeviceptr d_logits = 0;
+    CUdeviceptr d_ig_qs = 0;
+    CUdeviceptr d_ig_qh = 0;
+    CUdeviceptr d_ig_hdr = 0;
     int lm_blocks = 0;
 
     // Mapped zero-copy control & dual-GPU sync
@@ -309,7 +313,7 @@ public:
                     _mm_lfence();
                     igpu.launch_lm_head_slice_q6k(igpu_lm_ql, igpu_lm_qh, igpu_lm_sc, igpu_lm_d,
                                                   cl_shared_x, cl_lm_val, cl_lm_idx,
-                                                  vocab_igpu, cfg.n_embd, vocab_dgpu);
+                                                  vocab_igpu, cfg.n_embd, vocab_dgpu, cl_lm_logits);
                     igpu.finish();
                     igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_val, 1, 0,
                                              (size_t)igpu_lm_groups * 4, h_igpu_lm_val.data(), 0, nullptr, nullptr);
@@ -491,7 +495,7 @@ public:
             } else {
                 igpu_split_layers.push_back(l);
                 int nb_e = cfg.n_embd / 256;
-                auto split_row_iq4 = [&](const TensorInfo& ti, SoAWeight& dgpu_w, cl_mem& igpu_buf) {
+                auto split_row_iq4 = [&](const TensorInfo& ti, SoAWeight& dgpu_w, cl_mem& igpu_buf, HostSoAWeight& ig_soa) {
                     size_t nb_d = (size_t)lw.ffn_dgpu * nb_e;
                     tmp_raw.resize(nb_d * 136); tmp_qs.resize(nb_d * 128); tmp_hdr.resize(nb_d * 8);
                     gguf.read_tensor_rows(ti, 0, lw.ffn_dgpu, tmp_raw.data());
@@ -507,14 +511,21 @@ public:
                     gguf.read_tensor_rows(ti, lw.ffn_dgpu, lw.ffn_igpu, tmp_raw.data());
                     igpu_buf = igpu.alloc_uma_ro(tmp_raw.data(), tmp_raw.size());
                     igpu_weights_bytes += tmp_raw.size();
+
+                    ig_soa.type = GGML_TYPE_IQ4_XS;
+                    ig_soa.M = lw.ffn_igpu; ig_soa.K = cfg.n_embd;
+                    ig_soa.qs.resize(nb_i * 128);
+                    ig_soa.hdr.resize(nb_i * 8);
+                    repack_iq4_xs_to_soa(tmp_raw.data(), ig_soa.qs.data(), ig_soa.hdr.data(), nb_i);
                 };
-                split_row_iq4(*tg, lw.w_ff_gate, lw.igpu_w_gate);
-                split_row_iq4(*tu, lw.w_ff_up,   lw.igpu_w_up);
+                split_row_iq4(*tg, lw.w_ff_gate, lw.igpu_w_gate, lw.ig_soa_gate);
+                split_row_iq4(*tu, lw.w_ff_up,   lw.igpu_w_up,   lw.ig_soa_up);
 
                 tmp_raw.resize(td->nbytes);
                 gguf.read_tensor(*td, tmp_raw.data());
                 int nb_dgpu = lw.ffn_dgpu / 256;
                 int nb_igpu = lw.ffn_igpu / 256;
+                size_t nb_dn_i = (size_t)cfg.n_embd * nb_igpu;
                 if (!lw.down_is_q5k) {
                     tmp_qs.resize((size_t)cfg.n_embd * nb_dgpu * 128);
                     tmp_hdr.resize((size_t)cfg.n_embd * nb_dgpu * 8);
@@ -525,10 +536,16 @@ public:
                     cu.h2d(lw.w_ff_down.d_hdr, tmp_hdr.data(), tmp_hdr.size());
                     vram_weights_bytes += tmp_qs.size() + tmp_hdr.size();
 
-                    std::vector<uint8_t> ig_dn((size_t)cfg.n_embd * nb_igpu * 136);
+                    std::vector<uint8_t> ig_dn(nb_dn_i * 136);
                     extract_iq4_xs_col_slice_aos(tmp_raw.data(), cfg.n_embd, cfg.n_ff, nb_dgpu, nb_igpu, ig_dn.data());
                     lw.igpu_w_down = igpu.alloc_uma_ro(ig_dn.data(), ig_dn.size());
                     igpu_weights_bytes += ig_dn.size();
+
+                    lw.ig_soa_down.type = GGML_TYPE_IQ4_XS;
+                    lw.ig_soa_down.M = cfg.n_embd; lw.ig_soa_down.K = lw.ffn_igpu;
+                    lw.ig_soa_down.qs.resize(nb_dn_i * 128);
+                    lw.ig_soa_down.hdr.resize(nb_dn_i * 8);
+                    repack_iq4_xs_to_soa(ig_dn.data(), lw.ig_soa_down.qs.data(), lw.ig_soa_down.hdr.data(), nb_dn_i);
                 } else {
                     tmp_qs.resize((size_t)cfg.n_embd * nb_dgpu * 128);
                     tmp_qh.resize((size_t)cfg.n_embd * nb_dgpu * 32);
@@ -544,10 +561,17 @@ public:
                     cu.h2d(lw.w_ff_down.d_hdr, tmp_hdr.data(), tmp_hdr.size());
                     vram_weights_bytes += tmp_qs.size() + tmp_qh.size() + tmp_hdr.size();
 
-                    std::vector<uint8_t> ig_dn((size_t)cfg.n_embd * nb_igpu * 176);
+                    std::vector<uint8_t> ig_dn(nb_dn_i * 176);
                     extract_q5_k_col_slice_aos(tmp_raw.data(), cfg.n_embd, cfg.n_ff, nb_dgpu, nb_igpu, ig_dn.data());
                     lw.igpu_w_down = igpu.alloc_uma_ro(ig_dn.data(), ig_dn.size());
                     igpu_weights_bytes += ig_dn.size();
+
+                    lw.ig_soa_down.type = GGML_TYPE_Q5_K;
+                    lw.ig_soa_down.M = cfg.n_embd; lw.ig_soa_down.K = lw.ffn_igpu;
+                    lw.ig_soa_down.qs.resize(nb_dn_i * 128);
+                    lw.ig_soa_down.qh.resize(nb_dn_i * 32);
+                    lw.ig_soa_down.hdr.resize(nb_dn_i * 16);
+                    repack_q5_k_to_soa(ig_dn.data(), lw.ig_soa_down.qs.data(), lw.ig_soa_down.qh.data(), lw.ig_soa_down.hdr.data(), nb_dn_i);
                 }
             }
         }
@@ -619,6 +643,18 @@ public:
         lm_blocks = (vocab_dgpu + 7) / 8;
         d_lm_bval = cu.alloc((size_t)lm_blocks * 4);
         d_lm_bidx = cu.alloc((size_t)lm_blocks * 4);
+        d_logits  = cu.alloc((size_t)cfg.n_vocab * 4);
+        if (!igpu_split_layers.empty()) {
+            size_t max_qs = 0, max_qh = 0, max_hdr = 0;
+            for (int l : igpu_split_layers) {
+                max_qs  = std::max({max_qs,  layers[l].ig_soa_gate.qs.size(),  layers[l].ig_soa_down.qs.size()});
+                max_qh  = std::max(max_qh,   layers[l].ig_soa_down.qh.size());
+                max_hdr = std::max({max_hdr, layers[l].ig_soa_gate.hdr.size(), layers[l].ig_soa_down.hdr.size()});
+            }
+            if (max_qs > 0)  d_ig_qs  = cu.alloc(max_qs);
+            if (max_qh > 0)  d_ig_qh  = cu.alloc(max_qh);
+            if (max_hdr > 0) d_ig_hdr = cu.alloc(max_hdr);
+        }
         vram_scratch_bytes = cu.allocated_vram - before;
 
         h_ctrl     = (volatile int*)cu.alloc_mapped_host(64, d_ctrl);
@@ -833,12 +869,12 @@ public:
             }
         }
 
-        // Q6_K LM Head + Argmax
+        // Q6_K LM Head -> Single-Pass d_logits + Argmax
         {
             int M = vocab_dgpu, K = ne;
             void* args[] = {
                 &w_output_dgpu.d_ql, &w_output_dgpu.d_qh, &w_output_dgpu.d_sc, &w_output_dgpu.d_d,
-                &d_xq, &nul, &d_lm_bval, &d_lm_bidx, &M, &K
+                &d_xq, &d_logits, &d_lm_bval, &d_lm_bidx, &M, &K
             };
             cu.launch("gemv_q6_k_soa", lm_blocks, 1, 1, 128, 1, 1, 0, args, s);
             int N = lm_blocks;
@@ -889,22 +925,8 @@ public:
     }
 
     void decode_step_logits(int token_id, int pos, std::vector<float>& out_logits) override {
-        if (!d_logits) d_logits = cu.alloc((size_t)cfg.n_vocab * 4);
+        // decode_step already computed d_logits (and cl_lm_logits on iGPU) in a single pass!
         decode_step(token_id, pos);
-        CUstream s = cu.stream_main;
-        CUdeviceptr nul = 0;
-        int M = vocab_dgpu, K = cfg.n_embd;
-        if (vocab_igpu > 0) {
-            igpu.launch_lm_head_slice_q6k(igpu_lm_ql, igpu_lm_qh, igpu_lm_sc, igpu_lm_d,
-                                          cl_shared_x, cl_lm_val, cl_lm_idx,
-                                          vocab_igpu, K, vocab_dgpu, cl_lm_logits);
-        }
-        void* args[] = {
-            &w_output_dgpu.d_ql, &w_output_dgpu.d_qh, &w_output_dgpu.d_sc, &w_output_dgpu.d_d,
-            &d_xq, &d_logits, &nul, &nul, &M, &K
-        };
-        cu.launch("gemv_q6_k_soa", lm_blocks, 1, 1, 128, 1, 1, 0, args, s);
-        cu.sync(s);
         out_logits.resize(cfg.n_vocab);
         cu.d2h(out_logits.data(), d_logits, (size_t)vocab_dgpu * 4);
         if (vocab_igpu > 0) {
@@ -915,8 +937,7 @@ public:
 
     int prefill(const std::vector<int>& tokens, int pos_start = 0) override {
         if (tokens.empty()) return cfg.bos_id;
-        bool can_tc = (igpu_split_layers.empty() && tokens.size() >= 4);
-        if (!can_tc) {
+        if (tokens.size() < 4) {
             int next_tok = 0;
             for (size_t i = 0; i < tokens.size(); ++i) next_tok = decode_step(tokens[i], pos_start + (int)i);
             return next_tok;
@@ -927,9 +948,7 @@ public:
     void prefill_logits(const std::vector<int>& tokens, int pos_start, std::vector<float>& out_logits) override {
         out_logits.resize(cfg.n_vocab);
         if (tokens.empty()) return;
-        if (!d_logits) d_logits = cu.alloc((size_t)cfg.n_vocab * 4);
-        bool can_tc = (igpu_split_layers.empty() && tokens.size() >= 4);
-        if (can_tc) {
+        if (tokens.size() >= 4) {
             run_prefill_tc(tokens, pos_start, &out_logits);
         } else {
             for (size_t i = 0; i + 1 < tokens.size(); ++i) decode_step(tokens[i], pos_start + (int)i);
@@ -1047,6 +1066,34 @@ public:
                     cu.launch("swiglu_to_q8_1_batched", ((tot_f >> 5) + 3) / 4, 1, 1, 128, 1, 1, 0, ga, s);
                 }
                 launch_gemm_tc_q8(lw.w_ff_down, d_xq, d_sub, B, s);
+
+                // Dual-GPU Batched Prefill: stream the small iGPU FFN slice through SM86 INT8 Tensor Cores!
+                if (lw.ffn_igpu > 0) {
+                    {
+                        void* args[] = { &d_h, (void*)&lw.post_attn_norm, &d_xq, &nul, &ne, &B, &eps };
+                        cu.launch("rmsnorm_to_q8_1_batched", B, 1, 1, 256, 1, 1, 0, args, s);
+                    }
+                    auto stream_tc = [&](const HostSoAWeight& hw, CUdeviceptr x_in, CUdeviceptr y_out) {
+                        cu.h2d_async(d_ig_qs,  hw.qs.data(),  hw.qs.size(),  s);
+                        if (!hw.qh.empty()) cu.h2d_async(d_ig_qh, hw.qh.data(), hw.qh.size(), s);
+                        cu.h2d_async(d_ig_hdr, hw.hdr.data(), hw.hdr.size(), s);
+                        SoAWeight sw{hw.type, hw.M, hw.K, d_ig_qs, hw.qh.empty() ? 0 : d_ig_qh, d_ig_hdr};
+                        launch_gemm_tc_q8(sw, x_in, y_out, B, s);
+                    };
+                    stream_tc(lw.ig_soa_gate, d_xq, d_ff_mid);
+                    stream_tc(lw.ig_soa_up,   d_xq, d_ff_up);
+                    {
+                        int tot_ig = B * lw.ffn_igpu;
+                        void* ga[] = { &d_ff_mid, &d_ff_up, &d_xq, &tot_ig };
+                        cu.launch("swiglu_to_q8_1_batched", ((tot_ig >> 5) + 3) / 4, 1, 1, 128, 1, 1, 0, ga, s);
+                    }
+                    stream_tc(lw.ig_soa_down, d_xq, d_ff_mid);
+                    {
+                        int tot_e = B * ne;
+                        void* ra[] = { &d_sub, &d_ff_mid, &tot_e };
+                        cu.launch("add_residual_batched", (tot_e + 255) / 256, 1, 1, 256, 1, 1, 0, ra, s);
+                    }
+                }
                 {
                     int tot = B * ne;
                     void* ra[] = { &d_h, &d_sub, &tot };

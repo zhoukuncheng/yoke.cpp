@@ -30,6 +30,15 @@ struct SoAWeight {
     CUdeviceptr d_hdr = 0;
 };
 
+struct HostSoAWeight {
+    uint32_t type = 0;
+    int M = 0;
+    int K = 0;
+    std::vector<uint8_t> qs;
+    std::vector<uint8_t> qh;
+    std::vector<uint8_t> hdr;
+};
+
 struct LayerWeights {
     bool is_swa = true;
     int head_dim = 256;
@@ -56,6 +65,7 @@ struct LayerWeights {
     cl_mem igpu_w_gate = nullptr;
     cl_mem igpu_w_up = nullptr;
     cl_mem igpu_w_down = nullptr;
+    HostSoAWeight ig_soa_gate, ig_soa_up, ig_soa_down;
 
     SoAWeight w_inp_gate; // [n_ple, n_embd] F16
     SoAWeight w_proj;     // [n_embd, n_ple] F16
@@ -117,6 +127,8 @@ public:
     CUdeviceptr d_lm_bval = 0;
     CUdeviceptr d_lm_bidx = 0;
     CUdeviceptr d_logits = 0;
+    CUdeviceptr d_ig_qs = 0;
+    CUdeviceptr d_ig_hdr = 0;
     int lm_blocks = 0;
 
     // Zero-copy pinned mapped host <-> CUDA <-> AMD 680M OpenCL control & data!
@@ -212,7 +224,7 @@ public:
         });
         cu.compile_kernels(YOKE_EXTRA_CUDA_KERNELS, {
             "gemm_iq4_xs_tc_int8", "gemm_q5_k_tc_int8", "gemm_f16_bf16_tc",
-            "geglu_to_q8_1_batched", "fp32_to_fp16_batched",
+            "geglu_to_q8_1_batched", "fp32_to_fp16_batched", "add_residual_batched",
             "ple_combine_batched", "ple_gate_mul_to_fp16_batched"
         });
 
@@ -305,9 +317,9 @@ public:
                         _mm_pause();
                     }
                     _mm_lfence();
-                    // Pass softcap=0.0f for monotonic argmax (matches RTX 3070 Ti raw logits!)
+                    // Single-pass softcapped logits + group argmax (matches dGPU softcapped logits & eliminates 2nd LM-head pass!)
                     igpu.launch_lm_head_slice(igpu_w_lm_head, cl_shared_x, cl_lm_val, cl_lm_idx,
-                                              vocab_igpu, cfg.n_embd, vocab_dgpu, 0.0f);
+                                              vocab_igpu, cfg.n_embd, vocab_dgpu, cfg.final_logit_softcap, cl_lm_logits);
                     igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_val, 0, 0, (size_t)igpu_lm_groups * 4, h_igpu_lm_val.data(), 0, nullptr, nullptr);
                     igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_idx, 0, 0, (size_t)igpu_lm_groups * 4, h_igpu_lm_idx.data(), 0, nullptr, nullptr);
                     igpu.finish();
@@ -504,7 +516,7 @@ public:
             } else {
                 igpu_split_layers.push_back(l);
                 int nb_e = cfg.n_embd / 256;
-                auto split_row_iq4 = [&](const TensorInfo& ti, SoAWeight& dgpu_w, cl_mem& igpu_buf) {
+                auto split_row_iq4 = [&](const TensorInfo& ti, SoAWeight& dgpu_w, cl_mem& igpu_buf, HostSoAWeight& ig_soa) {
                     size_t nb_d = (size_t)lw.ffn_dgpu * nb_e;
                     tmp_raw.resize(nb_d * 136);
                     tmp_qs.resize(nb_d * 128);
@@ -524,9 +536,15 @@ public:
                     gguf.read_tensor_rows(ti, lw.ffn_dgpu, lw.ffn_igpu, tmp_raw.data());
                     igpu_buf = igpu.alloc_uma_ro(tmp_raw.data(), tmp_raw.size());
                     igpu_weights_bytes += tmp_raw.size();
+
+                    ig_soa.type = GGML_TYPE_IQ4_XS;
+                    ig_soa.M = lw.ffn_igpu; ig_soa.K = cfg.n_embd;
+                    ig_soa.qs.resize(nb_i * 128);
+                    ig_soa.hdr.resize(nb_i * 8);
+                    repack_iq4_xs_to_soa(tmp_raw.data(), ig_soa.qs.data(), ig_soa.hdr.data(), nb_i);
                 };
-                split_row_iq4(*tg, lw.w_gate, lw.igpu_w_gate);
-                split_row_iq4(*tu, lw.w_up,   lw.igpu_w_up);
+                split_row_iq4(*tg, lw.w_gate, lw.igpu_w_gate, lw.ig_soa_gate);
+                split_row_iq4(*tu, lw.w_up,   lw.igpu_w_up,   lw.ig_soa_up);
 
                 tmp_raw.resize(td->nbytes);
                 gguf.read_tensor(*td, tmp_raw.data());
@@ -550,6 +568,13 @@ public:
                                              igpu_down.data());
                 lw.igpu_w_down = igpu.alloc_uma_ro(igpu_down.data(), igpu_down.size());
                 igpu_weights_bytes += igpu_down.size();
+
+                size_t nb_dn_i = (size_t)cfg.n_embd * nb_igpu;
+                lw.ig_soa_down.type = GGML_TYPE_IQ4_XS;
+                lw.ig_soa_down.M = cfg.n_embd; lw.ig_soa_down.K = lw.ffn_igpu;
+                lw.ig_soa_down.qs.resize(nb_dn_i * 128);
+                lw.ig_soa_down.hdr.resize(nb_dn_i * 8);
+                repack_iq4_xs_to_soa(igpu_down.data(), lw.ig_soa_down.qs.data(), lw.ig_soa_down.hdr.data(), nb_dn_i);
             }
 
             if (cfg.n_embd_ple > 0) {
@@ -626,6 +651,16 @@ public:
         lm_blocks = (vocab_dgpu + 7) / 8;
         d_lm_bval = cu.alloc((size_t)lm_blocks * 4);
         d_lm_bidx = cu.alloc((size_t)lm_blocks * 4);
+        d_logits  = cu.alloc((size_t)cfg.n_vocab * 4);
+        if (!igpu_split_layers.empty()) {
+            size_t max_qs = 0, max_hdr = 0;
+            for (int l : igpu_split_layers) {
+                max_qs  = std::max({max_qs,  layers[l].ig_soa_gate.qs.size(),  layers[l].ig_soa_down.qs.size()});
+                max_hdr = std::max({max_hdr, layers[l].ig_soa_gate.hdr.size(), layers[l].ig_soa_down.hdr.size()});
+            }
+            if (max_qs > 0)  d_ig_qs  = cu.alloc(max_qs);
+            if (max_hdr > 0) d_ig_hdr = cu.alloc(max_hdr);
+        }
         vram_scratch_bytes = cu.allocated_vram - before;
 
         h_ctrl     = (volatile int*)cu.alloc_mapped_host(64, d_ctrl);
@@ -852,13 +887,13 @@ public:
             }
         }
 
-        // 3. Tied LM Head (Q4_K) + Block Argmax -> Final Argmax (d_xq already holds output_norm(h)!)
+        // 3. Tied LM Head (Q4_K) -> Single-Pass Softcapped d_logits + Block Argmax -> Final Argmax!
         {
             int M = vocab_dgpu, K = ne;
-            float sc = 0.0f; // softcap is strictly monotonic; skipped for greedy argmax!
+            float sc = cfg.final_logit_softcap;
             void* args[] = {
                 &w_token_embd_dgpu.d_qs, &w_token_embd_dgpu.d_hdr, &d_xq,
-                &nul, &d_lm_bval, &d_lm_bidx, &M, &K, &sc
+                &d_logits, &d_lm_bval, &d_lm_bidx, &M, &K, &sc
             };
             cu.launch("gemv_q4_k_soa", lm_blocks, 1, 1, 128, 1, 1, 0, args, s);
             int N = lm_blocks;
@@ -1092,8 +1127,7 @@ public:
 
     int prefill(const std::vector<int>& tokens, int pos_start = 0) override {
         if (tokens.empty()) return cfg.bos_id;
-        bool can_tc = (igpu_split_layers.empty() && tokens.size() >= 4);
-        if (!can_tc) {
+        if (tokens.size() < 4) {
             int next_tok = 0;
             for (size_t i = 0; i < tokens.size(); ++i) {
                 next_tok = decode_step(tokens[i], pos_start + (int)i);
@@ -1106,9 +1140,7 @@ public:
     void prefill_logits(const std::vector<int>& tokens, int pos_start, std::vector<float>& out_logits) override {
         out_logits.resize(cfg.n_vocab);
         if (tokens.empty()) return;
-        if (!d_logits) d_logits = cu.alloc((size_t)cfg.n_vocab * 4);
-        bool can_tc = (igpu_split_layers.empty() && tokens.size() >= 4);
-        if (can_tc) {
+        if (tokens.size() >= 4) {
             run_prefill_tc(tokens, pos_start, &out_logits);
         } else {
             for (size_t i = 0; i + 1 < tokens.size(); ++i) {
@@ -1119,24 +1151,9 @@ public:
     }
 
     void decode_step_logits(int token_id, int pos, std::vector<float>& out_logits) override {
-        if (!d_logits) d_logits = cu.alloc((size_t)cfg.n_vocab * 4);
+        // decode_step already computed full softcapped logits in d_logits (and cl_lm_logits on iGPU) in a single pass!
         decode_step(token_id, pos);
-        // d_xq already holds RMSNorm(h, output_norm) in Q8_1, and h_shared_x holds FP32 when vocab_igpu > 0!
-        CUstream s = cu.stream_main;
-        CUdeviceptr nul = 0;
-        int M = vocab_dgpu, K = cfg.n_embd;
-        float sc = cfg.final_logit_softcap;
-        if (vocab_igpu > 0) {
-            igpu.launch_lm_head_slice(igpu_w_lm_head, cl_shared_x, cl_lm_val, cl_lm_idx,
-                                      vocab_igpu, K, vocab_dgpu, sc, cl_lm_logits);
-        }
-        void* args[] = {
-            &w_token_embd_dgpu.d_qs, &w_token_embd_dgpu.d_hdr, &d_xq,
-            &d_logits, &nul, &nul, &M, &K, &sc
-        };
-        cu.launch("gemv_q4_k_soa", lm_blocks, 1, 1, 128, 1, 1, 0, args, s);
         out_logits.resize(cfg.n_vocab);
-        cu.sync(s);
         cu.d2h(out_logits.data(), d_logits, (size_t)vocab_dgpu * 4);
         if (vocab_igpu > 0) {
             igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_logits, 1, 0,
@@ -1258,6 +1275,33 @@ public:
                     cu.launch("geglu_to_q8_1_batched", ((tot_f >> 5) + 3) / 4, 1, 1, 128, 1, 1, 0, gargs, s);
                 }
                 launch_gemm_tc_q8(lw.w_down, d_xq, d_sub, B, s);
+
+                // Dual-GPU Batched Prefill: stream the small iGPU FFN slice through SM86 INT8 Tensor Cores (~4.5 MiB staging)!
+                if (lw.ffn_igpu > 0) {
+                    {
+                        void* args[] = { &d_h, (void*)&lw.ffn_norm, &d_xq, &nul, &ne, &B, &eps };
+                        cu.launch("rmsnorm_to_q8_1_batched", B, 1, 1, 256, 1, 1, 0, args, s);
+                    }
+                    auto stream_tc = [&](const HostSoAWeight& hw, CUdeviceptr x_in, CUdeviceptr y_out) {
+                        cu.h2d_async(d_ig_qs,  hw.qs.data(),  hw.qs.size(),  s);
+                        cu.h2d_async(d_ig_hdr, hw.hdr.data(), hw.hdr.size(), s);
+                        SoAWeight sw{hw.type, hw.M, hw.K, d_ig_qs, 0, d_ig_hdr};
+                        launch_gemm_tc_q8(sw, x_in, y_out, B, s);
+                    };
+                    stream_tc(lw.ig_soa_gate, d_xq, d_ff_mid);
+                    stream_tc(lw.ig_soa_up,   d_xq, d_ff_up);
+                    {
+                        int tot_ig = B * lw.ffn_igpu;
+                        void* gargs[] = { &d_ff_mid, &d_ff_up, &d_xq, &tot_ig };
+                        cu.launch("geglu_to_q8_1_batched", ((tot_ig >> 5) + 3) / 4, 1, 1, 128, 1, 1, 0, gargs, s);
+                    }
+                    stream_tc(lw.ig_soa_down, d_xq, d_ff_mid);
+                    {
+                        int tot_e = B * ne;
+                        void* rargs[] = { &d_sub, &d_ff_mid, &tot_e };
+                        cu.launch("add_residual_batched", (tot_e + 255) / 256, 1, 1, 256, 1, 1, 0, rargs, s);
+                    }
+                }
                 {
                     float ls = (cfg.n_embd_ple > 0) ? 1.0f : lw.layer_scale;
                     void* args[] = { &d_h, &d_sub, &nul, (void*)&lw.post_ffw_norm, &ls, &ne, &B, &eps };
@@ -1311,12 +1355,12 @@ public:
                 if (vocab_igpu > 0) {
                     cu.sync(s);
                     igpu.launch_lm_head_slice(igpu_w_lm_head, cl_shared_x, cl_lm_val, cl_lm_idx,
-                                              vocab_igpu, ne, vocab_dgpu, 0.0f);
+                                              vocab_igpu, ne, vocab_dgpu, cfg.final_logit_softcap);
                 }
-                float sc = 0.0f;
+                float sc = cfg.final_logit_softcap;
                 void* args[] = {
                     &w_token_embd_dgpu.d_qs, &w_token_embd_dgpu.d_hdr, &d_xq,
-                    &nul, &d_lm_bval, &d_lm_bidx, &M, &K, &sc
+                    &d_logits, &d_lm_bval, &d_lm_bidx, &M, &K, &sc
                 };
                 cu.launch("gemv_q4_k_soa", lm_blocks, 1, 1, 128, 1, 1, 0, args, s);
                 int N = lm_blocks;
