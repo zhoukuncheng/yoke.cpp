@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  unit-tests-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run unit tests (Linux GCC)
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Isrc tests/test_unit.cpp -o yoke_tests
+          ./yoke_tests
+
+  build-and-test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build with CMake (Windows)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+      - name: Run unit tests (Windows)
+        run: |
+          .\build\Release\yoke_tests.exe
+          .\build\Release\yoke.exe --version

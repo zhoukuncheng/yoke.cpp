@@ -106,8 +106,6 @@ public:
     NvmeRowCache embd_nvme_cache;
 
     int prefill_batch = 64;
-    size_t fp16_tile_elems = 0;
-    CUdeviceptr d_fp16_tile = 0;
     CUdeviceptr d_x_fp16 = 0;
     CUdeviceptr d_ff_up = 0;
     CUdeviceptr d_h = 0;
@@ -168,11 +166,13 @@ public:
     bool graph_captured = false;
     int step_seq_counter = 0;
 
-    // Dedicated AMD 680M background worker thread (avoids thread spawn overhead!)
+    // Dedicated iGPU background worker thread (avoids thread spawn overhead!)
     std::thread igpu_thread;
     std::atomic<int> igpu_cmd_seq{0};
     std::atomic<int> igpu_done_seq{0};
     std::atomic<bool> igpu_stop{false};
+    std::atomic<bool> igpu_failed{false};
+    std::string igpu_error;
     bool igpu_thread_started = false;
 
     size_t vram_weights_bytes = 0;
@@ -291,38 +291,47 @@ public:
                 }
                 last_seq = seq;
 
-                // Execute each split FFN layer concurrently with RTX 3070 Ti CUDA Graph!
-                for (size_t idx = 0; idx < igpu_split_layers.size(); ++idx) {
-                    int l = igpu_split_layers[idx];
-                    int target = seq + (int)idx + 1;
-                    while (h_flags[0] < target) {
-                        if (igpu_stop.load(std::memory_order_relaxed)) return;
-                        _mm_pause();
+                try {
+                    // Execute each split FFN layer concurrently with NVIDIA dGPU CUDA Graph!
+                    for (size_t idx = 0; idx < igpu_split_layers.size(); ++idx) {
+                        int l = igpu_split_layers[idx];
+                        int target = seq + (int)idx + 1;
+                        while (h_flags[0] < target) {
+                            if (igpu_stop.load(std::memory_order_relaxed)) return;
+                            _mm_pause();
+                        }
+                        _mm_lfence();
+                        const LayerWeights& lw = layers[l];
+                        igpu.run_ffn_slice(lw.igpu_w_gate, lw.igpu_w_up, lw.igpu_w_down,
+                                           cl_shared_x, cl_ffn_mid, cl_shared_partial,
+                                           lw.ffn_igpu, cfg.n_embd);
+                        igpu.finish();
+                        _mm_sfence();
+                        h_flags[1] = target; // Zero-latency wake dGPU CUDA Graph!
                     }
-                    _mm_lfence();
-                    const LayerWeights& lw = layers[l];
-                    igpu.run_ffn_slice(lw.igpu_w_gate, lw.igpu_w_up, lw.igpu_w_down,
-                                       cl_shared_x, cl_ffn_mid, cl_shared_partial,
-                                       lw.ffn_igpu, cfg.n_embd);
-                    igpu.finish();
-                    _mm_sfence();
-                    h_flags[1] = target; // Zero-latency wake RTX 3070 Ti CUDA Graph!
-                }
 
-                // Execute LM-head horizontal slice concurrently with RTX 3070 Ti!
-                if (vocab_igpu > 0) {
-                    int target = seq + 400;
-                    while (h_flags[0] < target) {
-                        if (igpu_stop.load(std::memory_order_relaxed)) return;
-                        _mm_pause();
+                    // Execute LM-head horizontal slice concurrently with dGPU!
+                    if (vocab_igpu > 0) {
+                        int target = seq + 400;
+                        while (h_flags[0] < target) {
+                            if (igpu_stop.load(std::memory_order_relaxed)) return;
+                            _mm_pause();
+                        }
+                        _mm_lfence();
+                        // Single-pass softcapped logits + group argmax (matches dGPU softcapped logits & eliminates 2nd LM-head pass!)
+                        igpu.launch_lm_head_slice(igpu_w_lm_head, cl_shared_x, cl_lm_val, cl_lm_idx,
+                                                  vocab_igpu, cfg.n_embd, vocab_dgpu, cfg.final_logit_softcap, cl_lm_logits);
+                        igpu.read_buf(cl_lm_val, h_igpu_lm_val.data(), (size_t)igpu_lm_groups * 4, false);
+                        igpu.read_buf(cl_lm_idx, h_igpu_lm_idx.data(), (size_t)igpu_lm_groups * 4, false);
+                        igpu.finish();
                     }
-                    _mm_lfence();
-                    // Single-pass softcapped logits + group argmax (matches dGPU softcapped logits & eliminates 2nd LM-head pass!)
-                    igpu.launch_lm_head_slice(igpu_w_lm_head, cl_shared_x, cl_lm_val, cl_lm_idx,
-                                              vocab_igpu, cfg.n_embd, vocab_dgpu, cfg.final_logit_softcap, cl_lm_logits);
-                    igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_val, 0, 0, (size_t)igpu_lm_groups * 4, h_igpu_lm_val.data(), 0, nullptr, nullptr);
-                    igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_idx, 0, 0, (size_t)igpu_lm_groups * 4, h_igpu_lm_idx.data(), 0, nullptr, nullptr);
-                    igpu.finish();
+                } catch (const std::exception& e) {
+                    igpu_error = e.what();
+                    igpu_failed.store(true, std::memory_order_release);
+                    h_flags[1] = -1; // Abort sentinel wakes dGPU wait loop immediately!
+                    _mm_sfence();
+                    igpu_done_seq.store(seq, std::memory_order_release);
+                    return;
                 }
 
                 igpu_done_seq.store(seq, std::memory_order_release);
@@ -408,6 +417,10 @@ public:
 
         const TensorInfo* te = gguf.find("token_embd.weight");
         if (!te) throw std::runtime_error("Missing token_embd.weight");
+        if (te->type != GGML_TYPE_Q4_K) {
+            throw std::runtime_error("Gemma4Engine currently requires Q4_K token_embd.weight (as in IQ4_XS GGUFs), got GGML type " +
+                                     std::to_string(te->type));
+        }
         int n_vocab = (int)te->dims[1];
         int n_embd = (int)te->dims[0];
         size_t te_row_bytes = (size_t)(n_embd / 256) * 144;
@@ -454,6 +467,10 @@ public:
         if (cfg.n_embd_ple > 0) {
             const TensorInfo* ple_te = gguf.find("per_layer_token_embd.weight");
             if (!ple_te) throw std::runtime_error("Missing per_layer_token_embd.weight");
+            if (ple_te->type != GGML_TYPE_Q5_K) {
+                throw std::runtime_error("Gemma4Engine requires Q5_K per_layer_token_embd.weight, got GGML type " +
+                                         std::to_string(ple_te->type));
+            }
             size_t ple_row_bytes = (size_t)(ple_te->dims[0] / 256) * 176;
             ple_nvme_cache.init(&gguf.file, gguf.data_offset + ple_te->offset, ple_row_bytes,
                                 opt.nvme_cache_mb * 1024ULL * 1024ULL, (size_t)ple_te->dims[1]);
@@ -487,13 +504,27 @@ public:
                 gguf.read_tensor(*ls, &lw.layer_scale);
             }
 
-            lw.wq = upload_soa_weight(*gguf.find(pfx + "attn_q.weight"), tmp_raw, tmp_qs, tmp_qh, tmp_hdr);
-            lw.wo = upload_soa_weight(*gguf.find(pfx + "attn_output.weight"), tmp_raw, tmp_qs, tmp_qh, tmp_hdr);
+            auto require_proj_quant = [](const TensorInfo& ti) {
+                if (ti.type != GGML_TYPE_IQ4_XS && ti.type != GGML_TYPE_Q5_K) {
+                    throw std::runtime_error("Unsupported quantization type " + std::to_string(ti.type) +
+                                             " for tensor '" + ti.name + "' (Gemma4Engine requires IQ4_XS or Q5_K)");
+                }
+            };
+            const TensorInfo* twq = gguf.find(pfx + "attn_q.weight");
+            const TensorInfo* two = gguf.find(pfx + "attn_output.weight");
+            if (!twq || !two) throw std::runtime_error("Missing attention Q/O weights in layer " + std::to_string(l));
+            require_proj_quant(*twq); require_proj_quant(*two);
+            lw.wq = upload_soa_weight(*twq, tmp_raw, tmp_qs, tmp_qh, tmp_hdr);
+            lw.wo = upload_soa_weight(*two, tmp_raw, tmp_qs, tmp_qh, tmp_hdr);
 
             if (lw.owns_kv) {
                 lw.attn_k_norm = upload_f32_1d(pfx + "attn_k_norm.weight");
-                lw.wk = upload_soa_weight(*gguf.find(pfx + "attn_k.weight"), tmp_raw, tmp_qs, tmp_qh, tmp_hdr);
+                const TensorInfo* twk = gguf.find(pfx + "attn_k.weight");
+                if (!twk) throw std::runtime_error("Missing attn_k.weight in layer " + std::to_string(l));
+                require_proj_quant(*twk);
+                lw.wk = upload_soa_weight(*twk, tmp_raw, tmp_qs, tmp_qh, tmp_hdr);
                 if (const TensorInfo* tv = gguf.find(pfx + "attn_v.weight")) {
+                    require_proj_quant(*tv);
                     lw.has_v = true;
                     lw.wv = upload_soa_weight(*tv, tmp_raw, tmp_qs, tmp_qh, tmp_hdr);
                 } else {
@@ -504,6 +535,16 @@ public:
             const TensorInfo* tg = gguf.find(pfx + "ffn_gate.weight");
             const TensorInfo* tu = gguf.find(pfx + "ffn_up.weight");
             const TensorInfo* td = gguf.find(pfx + "ffn_down.weight");
+            if (!tg || !tu || !td) throw std::runtime_error("Missing FFN weights in layer " + std::to_string(l));
+            if (tg->type != GGML_TYPE_IQ4_XS || tu->type != GGML_TYPE_IQ4_XS) {
+                throw std::runtime_error("Gemma4Engine fused GeGLU requires IQ4_XS for ffn_gate/ffn_up (got types " +
+                                         std::to_string(tg->type) + "/" + std::to_string(tu->type) + " in layer " +
+                                         std::to_string(l) + ")");
+            }
+            require_proj_quant(*td);
+            if (opt.igpu_split > 0.0f && td->type != GGML_TYPE_IQ4_XS) {
+                throw std::runtime_error("Gemma4Engine Dual-GPU --igpu-split requires IQ4_XS ffn_down in layer " + std::to_string(l));
+            }
 
             bool split_this = (opt.igpu_split > 0.0f && igpu.available && (l % std::max(1, opt.igpu_stride) == 0));
             lw.ffn_igpu = split_this ? ((int)(cfg.n_ff * opt.igpu_split) / 256) * 256 : 0;
@@ -939,8 +980,11 @@ public:
             graph_captured = true;
         }
 
-        // Kick off AMD 680M worker BEFORE launching RTX 3070 Ti CUDA Graph!
+        // Kick off iGPU worker BEFORE launching dGPU CUDA Graph!
         if (is_dual) {
+            if (igpu_failed.load(std::memory_order_acquire)) {
+                throw std::runtime_error("iGPU worker previously failed: " + igpu_error);
+            }
             igpu_cmd_seq.store(cur_seq, std::memory_order_release);
         }
 
@@ -953,6 +997,9 @@ public:
 
         if (is_dual) {
             while (igpu_done_seq.load(std::memory_order_acquire) < cur_seq) _mm_pause();
+            if (igpu_failed.load(std::memory_order_acquire)) {
+                throw std::runtime_error("iGPU worker failed during decode: " + igpu_error);
+            }
         }
 
         int best_tok = h_ctrl[2];
@@ -1156,8 +1203,7 @@ public:
         out_logits.resize(cfg.n_vocab);
         cu.d2h(out_logits.data(), d_logits, (size_t)vocab_dgpu * 4);
         if (vocab_igpu > 0) {
-            igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_logits, 1, 0,
-                                     (size_t)vocab_igpu * 4, out_logits.data() + vocab_dgpu, 0, nullptr, nullptr);
+            igpu.read_buf(cl_lm_logits, out_logits.data() + vocab_dgpu, (size_t)vocab_igpu * 4, true);
         }
     }
 
@@ -1347,8 +1393,7 @@ public:
                     out_logits->resize(cfg.n_vocab);
                     cu.d2h(out_logits->data(), d_logits, (size_t)vocab_dgpu * 4);
                     if (vocab_igpu > 0) {
-                        igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_logits, 1, 0,
-                                                 (size_t)vocab_igpu * 4, out_logits->data() + vocab_dgpu, 0, nullptr, nullptr);
+                        igpu.read_buf(cl_lm_logits, out_logits->data() + vocab_dgpu, (size_t)vocab_igpu * 4, true);
                     }
                     return 0;
                 }
@@ -1370,8 +1415,8 @@ public:
                 int best_tok = h_ctrl[2];
                 if (vocab_igpu > 0) {
                     igpu.finish();
-                    igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_val, 1, 0, (size_t)igpu_lm_groups * 4, h_igpu_lm_val.data(), 0, nullptr, nullptr);
-                    igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_idx, 1, 0, (size_t)igpu_lm_groups * 4, h_igpu_lm_idx.data(), 0, nullptr, nullptr);
+                    igpu.read_buf(cl_lm_val, h_igpu_lm_val.data(), (size_t)igpu_lm_groups * 4, true);
+                    igpu.read_buf(cl_lm_idx, h_igpu_lm_idx.data(), (size_t)igpu_lm_groups * 4, true);
                     float best_val = h_out_val[0];
                     for (int i = 0; i < igpu_lm_groups; ++i) {
                         if (h_igpu_lm_val[i] > best_val) { best_val = h_igpu_lm_val[i]; best_tok = h_igpu_lm_idx[i]; }
@@ -1400,7 +1445,6 @@ public:
         auto [fv, tv] = cu.vram_info();
         st.vram_free_bytes = fv;
         st.vram_total_bytes = tv;
-        st.has_cublas = cu.has_cublas;
         st.gpu_name = cu.device_name;
         st.igpu_name = igpu.device_name;
         st.nvme_label = (cfg.n_embd_ple > 0) ? "NVMe PLE LRU Cache" : "";

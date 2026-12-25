@@ -261,14 +261,14 @@ public:
         up_one(aos_expert + 2 * part_b, s.d_qs, s.d_hdr);
     }
 
-    // Upload AoS expert -> Tier 2 AMD 680M UMA pool
+    // Upload AoS expert -> Tier 2 iGPU UMA pool
     void upload_to_tier2(int slot, const uint8_t* aos_expert) {
         if (!igpu || !igpu->available) return;
         size_t part_b = gate_nb * 136;
         const auto& s = igpu_slots[slot];
-        igpu->clEnqueueWriteBuffer(igpu->queue, s.w_gate, 0, 0, part_b, aos_expert + 0 * part_b, 0, nullptr, nullptr);
-        igpu->clEnqueueWriteBuffer(igpu->queue, s.w_up,   0, 0, part_b, aos_expert + 1 * part_b, 0, nullptr, nullptr);
-        igpu->clEnqueueWriteBuffer(igpu->queue, s.w_down, 1, 0, part_b, aos_expert + 2 * part_b, 0, nullptr, nullptr);
+        igpu->write_buf(s.w_gate, aos_expert + 0 * part_b, part_b, false);
+        igpu->write_buf(s.w_up,   aos_expert + 1 * part_b, part_b, false);
+        igpu->write_buf(s.w_down, aos_expert + 2 * part_b, part_b, true);
     }
 
     // Stream Tier-3 cold expert straight from NVMe SSD!
@@ -291,8 +291,11 @@ public:
 // =========================================================================
 inline void run_moe_3tier_benchmark(const std::string& gguf_file_for_nvme = "") {
     std::printf("\n====================================================================\n");
-    std::printf(" Yoke 3-Tier Sparse MoE Expert Hot-Cache Hardware Benchmark\n");
+    std::printf(" Yoke 3-Tier Sparse MoE Expert Cache Microbenchmark (Experimental)\n");
     std::printf("====================================================================\n");
+    std::printf(" NOTE: Synthetic Zipf routing trace (78%% T1 / 19%% T2 / 3%% T3) over\n");
+    std::printf("       a 192-slot active working set (~460 MiB), FFN expert kernels\n");
+    std::printf("       only (no router/attention). Full MoE GGUF loader is WIP.\n");
 
     CudaRuntime cu;
     cu.init(0);
@@ -522,13 +525,13 @@ inline void run_moe_3tier_benchmark(const std::string& gguf_file_for_nvme = "") 
 
     std::printf("[MoE] Model Profile : 48L x 128 Experts (top-8 active, embd=%d, ff_exp=%d, IQ4_XS)\n",
                 mcfg.n_embd, mcfg.n_ff_exp);
-    std::printf("[MoE] Total Model   : 15.0 GiB (%.2f MiB/expert; exceeds 8 GiB VRAM!)\n", expert_mb);
+    std::printf("[MoE] Working Set   : 192 active slots (~460 MiB; %.2f MiB/expert, synthetic trace)\n", expert_mb);
     std::printf("[MoE] Cache Hits    : Tier-1 RTX VRAM = %zu (%.1f%%) | Tier-2 AMD 680M UMA = %zu (%.1f%%) | Tier-3 NVMe = %zu (%.1f%%)\n",
                 cache.hits_tier1, 100.0 * cache.hits_tier1 / total_exec,
                 cache.hits_tier2, 100.0 * cache.hits_tier2 / total_exec,
                 cache.hits_tier3, 100.0 * cache.hits_tier3 / total_exec);
     if (has_nvme_file) {
-        std::printf("[MoE] NVMe DirectIO : %.1f MiB streamed cold directly from %s\n",
+        std::printf("[MoE] File Stream   : %.1f MiB cold reads (zero-mmap ReadFile) from %s\n",
                     cache.nvme_bytes_read / 1048576.0, gguf_file_for_nvme.c_str());
     }
     std::printf("[MoE] Naive PCIe Offload  : %.2f tok/s (%.2f ms/tok, %.1f ms for %d tok, %.1f GB/s eff, %zu PCIe stalls)\n",

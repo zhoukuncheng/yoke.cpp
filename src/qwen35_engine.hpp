@@ -112,8 +112,6 @@ public:
 
     // Scratchpads
     int prefill_batch = 320;
-    size_t fp16_tile_elems = 0;
-    CUdeviceptr d_fp16_tile = 0;
     CUdeviceptr d_x_fp16 = 0;
     CUdeviceptr d_h = 0;
     CUdeviceptr d_sub = 0;
@@ -171,6 +169,8 @@ public:
     std::atomic<int> igpu_cmd_seq{0};
     std::atomic<int> igpu_done_seq{0};
     std::atomic<bool> igpu_stop{false};
+    std::atomic<bool> igpu_failed{false};
+    std::string igpu_error;
     bool igpu_thread_started = false;
 
     size_t vram_weights_bytes = 0;
@@ -285,40 +285,47 @@ public:
                 if (seq == last_seq) { _mm_pause(); continue; }
                 last_seq = seq;
 
-                int slot = 0;
-                for (int l : igpu_split_layers) {
-                    slot++;
-                    int target = seq + slot;
-                    while (h_flags[0] < target) {
-                        if (igpu_stop.load(std::memory_order_relaxed)) return;
-                        _mm_pause();
+                try {
+                    int slot = 0;
+                    for (int l : igpu_split_layers) {
+                        slot++;
+                        int target = seq + slot;
+                        while (h_flags[0] < target) {
+                            if (igpu_stop.load(std::memory_order_relaxed)) return;
+                            _mm_pause();
+                        }
+                        _mm_lfence();
+                        const Qwen35Layer& lw = layers[l];
+                        igpu.run_ffn_slice_swiglu(lw.igpu_w_gate, lw.igpu_w_up, lw.igpu_w_down, lw.down_is_q5k,
+                                                  cl_shared_x, cl_ffn_mid, cl_shared_partial,
+                                                  lw.ffn_igpu, cfg.n_embd);
+                        igpu.finish();
+                        _mm_sfence();
+                        h_flags[1] = target;
+                        _mm_sfence();
                     }
-                    _mm_lfence();
-                    const Qwen35Layer& lw = layers[l];
-                    igpu.run_ffn_slice_swiglu(lw.igpu_w_gate, lw.igpu_w_up, lw.igpu_w_down, lw.down_is_q5k,
-                                              cl_shared_x, cl_ffn_mid, cl_shared_partial,
-                                              lw.ffn_igpu, cfg.n_embd);
-                    igpu.finish();
-                    _mm_sfence();
-                    h_flags[1] = target;
-                    _mm_sfence();
-                }
 
-                if (vocab_igpu > 0) {
-                    int lm_target = seq + 400;
-                    while (h_flags[0] < lm_target) {
-                        if (igpu_stop.load(std::memory_order_relaxed)) return;
-                        _mm_pause();
+                    if (vocab_igpu > 0) {
+                        int lm_target = seq + 400;
+                        while (h_flags[0] < lm_target) {
+                            if (igpu_stop.load(std::memory_order_relaxed)) return;
+                            _mm_pause();
+                        }
+                        _mm_lfence();
+                        igpu.launch_lm_head_slice_q6k(igpu_lm_ql, igpu_lm_qh, igpu_lm_sc, igpu_lm_d,
+                                                      cl_shared_x, cl_lm_val, cl_lm_idx,
+                                                      vocab_igpu, cfg.n_embd, vocab_dgpu, cl_lm_logits);
+                        igpu.finish();
+                        igpu.read_buf(cl_lm_val, h_igpu_lm_val.data(), (size_t)igpu_lm_groups * 4, true);
+                        igpu.read_buf(cl_lm_idx, h_igpu_lm_idx.data(), (size_t)igpu_lm_groups * 4, true);
                     }
-                    _mm_lfence();
-                    igpu.launch_lm_head_slice_q6k(igpu_lm_ql, igpu_lm_qh, igpu_lm_sc, igpu_lm_d,
-                                                  cl_shared_x, cl_lm_val, cl_lm_idx,
-                                                  vocab_igpu, cfg.n_embd, vocab_dgpu, cl_lm_logits);
-                    igpu.finish();
-                    igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_val, 1, 0,
-                                             (size_t)igpu_lm_groups * 4, h_igpu_lm_val.data(), 0, nullptr, nullptr);
-                    igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_idx, 1, 0,
-                                             (size_t)igpu_lm_groups * 4, h_igpu_lm_idx.data(), 0, nullptr, nullptr);
+                } catch (const std::exception& e) {
+                    igpu_error = e.what();
+                    igpu_failed.store(true, std::memory_order_release);
+                    h_flags[1] = -1;
+                    _mm_sfence();
+                    igpu_done_seq.store(seq, std::memory_order_release);
+                    return;
                 }
                 igpu_done_seq.store(seq, std::memory_order_release);
             }
@@ -479,6 +486,16 @@ public:
             const TensorInfo* tg = gguf.find(pfx + "ffn_gate.weight");
             const TensorInfo* tu = gguf.find(pfx + "ffn_up.weight");
             const TensorInfo* td = gguf.find(pfx + "ffn_down.weight");
+            if (!tg || !tu || !td) throw std::runtime_error("Missing FFN weights in Qwen35 layer " + std::to_string(l));
+            if (tg->type != GGML_TYPE_IQ4_XS || tu->type != GGML_TYPE_IQ4_XS) {
+                throw std::runtime_error("Qwen35Engine fused SwiGLU requires IQ4_XS ffn_gate/ffn_up (got types " +
+                                         std::to_string(tg->type) + "/" + std::to_string(tu->type) + " in layer " +
+                                         std::to_string(l) + ")");
+            }
+            if (td->type != GGML_TYPE_IQ4_XS && td->type != GGML_TYPE_Q5_K) {
+                throw std::runtime_error("Qwen35Engine requires IQ4_XS or Q5_K ffn_down (got type " +
+                                         std::to_string(td->type) + " in layer " + std::to_string(l) + ")");
+            }
             lw.down_is_q5k = (td->type == GGML_TYPE_Q5_K);
 
             bool split_this = (opt.igpu_split > 0.0f && igpu.available &&
@@ -904,7 +921,12 @@ public:
             graph_captured = true;
         }
 
-        if (is_dual) igpu_cmd_seq.store(cur_seq, std::memory_order_release);
+        if (is_dual) {
+            if (igpu_failed.load(std::memory_order_acquire)) {
+                throw std::runtime_error("iGPU worker previously failed: " + igpu_error);
+            }
+            igpu_cmd_seq.store(cur_seq, std::memory_order_release);
+        }
 
         if (opt.use_graph) cu.check(cu.cuGraphLaunch(decode_graph_exec, cu.stream_main), "GraphLaunch");
         else               enqueue_decode_graph(cu.stream_main);
@@ -912,6 +934,9 @@ public:
 
         if (is_dual) {
             while (igpu_done_seq.load(std::memory_order_acquire) < cur_seq) _mm_pause();
+            if (igpu_failed.load(std::memory_order_acquire)) {
+                throw std::runtime_error("iGPU worker failed during decode: " + igpu_error);
+            }
         }
 
         int best_tok = h_ctrl[2];
@@ -930,8 +955,7 @@ public:
         out_logits.resize(cfg.n_vocab);
         cu.d2h(out_logits.data(), d_logits, (size_t)vocab_dgpu * 4);
         if (vocab_igpu > 0) {
-            igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_logits, 1, 0,
-                                     (size_t)vocab_igpu * 4, out_logits.data() + vocab_dgpu, 0, nullptr, nullptr);
+            igpu.read_buf(cl_lm_logits, out_logits.data() + vocab_dgpu, (size_t)vocab_igpu * 4, true);
         }
     }
 
@@ -1125,8 +1149,7 @@ public:
                     out_logits->resize(cfg.n_vocab);
                     cu.d2h(out_logits->data(), d_logits, (size_t)vocab_dgpu * 4);
                     if (vocab_igpu > 0) {
-                        igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_logits, 1, 0,
-                                                 (size_t)vocab_igpu * 4, out_logits->data() + vocab_dgpu, 0, nullptr, nullptr);
+                        igpu.read_buf(cl_lm_logits, out_logits->data() + vocab_dgpu, (size_t)vocab_igpu * 4, true);
                     }
                     return 0;
                 }
@@ -1149,8 +1172,8 @@ public:
                 int best_tok = h_ctrl[2];
                 if (vocab_igpu > 0) {
                     igpu.finish();
-                    igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_val, 1, 0, (size_t)igpu_lm_groups * 4, h_igpu_lm_val.data(), 0, nullptr, nullptr);
-                    igpu.clEnqueueReadBuffer(igpu.queue, cl_lm_idx, 1, 0, (size_t)igpu_lm_groups * 4, h_igpu_lm_idx.data(), 0, nullptr, nullptr);
+                    igpu.read_buf(cl_lm_val, h_igpu_lm_val.data(), (size_t)igpu_lm_groups * 4, true);
+                    igpu.read_buf(cl_lm_idx, h_igpu_lm_idx.data(), (size_t)igpu_lm_groups * 4, true);
                     float best_val = h_out_val[0];
                     for (int i = 0; i < igpu_lm_groups; ++i) {
                         if (h_igpu_lm_val[i] > best_val) { best_val = h_igpu_lm_val[i]; best_tok = h_igpu_lm_idx[i]; }
@@ -1179,7 +1202,6 @@ public:
         auto [fv, tv] = cu.vram_info();
         st.vram_free_bytes = fv;
         st.vram_total_bytes = tv;
-        st.has_cublas = cu.has_cublas;
         st.gpu_name = cu.device_name;
         st.igpu_name = igpu.device_name;
         st.nvme_label = "NVMe Token-Embd LRU Cache";

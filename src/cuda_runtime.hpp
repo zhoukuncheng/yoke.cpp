@@ -28,16 +28,6 @@ using CUgraphExec = void*;
 using CUresult = int;
 using nvrtcProgram = void*;
 using nvrtcResult = int;
-using cublasHandle_t = void*;
-using cublasStatus_t = int;
-
-static constexpr int CUBLAS_OP_N = 0;
-static constexpr int CUBLAS_OP_T = 1;
-static constexpr int CUDA_R_32F  = 0;
-static constexpr int CUDA_R_16F  = 2;
-static constexpr int CUBLAS_COMPUTE_16F = 64;
-static constexpr int CUBLAS_COMPUTE_32F = 68;
-static constexpr int CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99;
 
 static constexpr unsigned int CU_MEMHOSTALLOC_PORTABLE  = 0x01;
 static constexpr unsigned int CU_MEMHOSTALLOC_DEVICEMAP = 0x02;
@@ -51,9 +41,6 @@ class CudaRuntime {
 public:
     HMODULE hCuda = nullptr;
     HMODULE hNvrtc = nullptr;
-    HMODULE hCublas = nullptr;
-    cublasHandle_t cublas = nullptr;
-    bool has_cublas = false;
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
     CUstream stream_main = nullptr;
@@ -75,7 +62,6 @@ public:
     ~CudaRuntime() {
         if (ctx) {
             if (cuCtxSetCurrent) cuCtxSetCurrent(ctx);
-            if (has_cublas && cublas && cublasDestroy_v2) cublasDestroy_v2(cublas);
             for (CUdeviceptr p : dev_allocs_) {
                 if (p && cuMemFree_v2) cuMemFree_v2(p);
             }
@@ -91,7 +77,6 @@ public:
             if (cuCtxDestroy_v2) cuCtxDestroy_v2(ctx);
             ctx = nullptr;
         }
-        if (hCublas) { FreeLibrary(hCublas); hCublas = nullptr; }
         if (hNvrtc)  { FreeLibrary(hNvrtc);  hNvrtc  = nullptr; }
         if (hCuda)   { FreeLibrary(hCuda);   hCuda   = nullptr; }
     }
@@ -149,17 +134,6 @@ public:
     nvrtcResult (*nvrtcGetPTXSize)(nvrtcProgram, size_t*) = nullptr;
     nvrtcResult (*nvrtcGetPTX)(nvrtcProgram, char*) = nullptr;
     nvrtcResult (*nvrtcDestroyProgram)(nvrtcProgram*) = nullptr;
-
-    // cuBLAS 13 dynamic symbols (for Ampere FP16 Tensor Core tiled Prefill!)
-    cublasStatus_t (*cublasCreate_v2)(cublasHandle_t*) = nullptr;
-    cublasStatus_t (*cublasDestroy_v2)(cublasHandle_t) = nullptr;
-    cublasStatus_t (*cublasSetStream_v2)(cublasHandle_t, CUstream) = nullptr;
-    cublasStatus_t (*cublasGemmEx)(
-        cublasHandle_t, int, int, int, int, int,
-        const void*, const void*, int, int,
-        const void*, int, int,
-        const void*, void*, int, int,
-        int, int) = nullptr;
 
     std::unordered_map<std::string, CUfunction> funcs;
 
@@ -263,78 +237,16 @@ public:
         cuDeviceGetAttribute(&sm_count, 16, dev);
         cuDeviceGetAttribute(&cc_major, 75, dev);
         cuDeviceGetAttribute(&cc_minor, 76, dev);
+        if (cc_major < 8) {
+            throw std::runtime_error(
+                "yoke.cpp requires an NVIDIA Ampere or newer GPU (Compute Capability >= 8.0 for mma.sync.m16n8k32 INT8 Tensor Cores), found SM " +
+                std::to_string(cc_major) + "." + std::to_string(cc_minor) + " (" + device_name + ")");
+        }
 
         // CU_CTX_MAP_HOST = 0x08 (enable zero-copy pinned mapped host memory!)
         check(cuCtxCreate_v2(&ctx, 0x08, dev), "cuCtxCreate");
         check(cuStreamCreate(&stream_main, CU_STREAM_NON_BLOCKING), "cuStreamCreate main");
         check(cuStreamCreate(&stream_copy, CU_STREAM_NON_BLOCKING), "cuStreamCreate copy");
-        // Note: Native Ampere mma.sync.m16n8k32 INT8 Tensor Core kernels are used by default
-        // (saves ~300 MiB VRAM, ~520 MiB RAM, and ~350 ms cold cuBLAS cubin JIT!).
-        // Call init_cublas() explicitly if cuBLAS FP16 fallback is requested.
-    }
-
-    bool init_cublas() {
-        if (has_cublas) return true;
-        const char* cuda_path = std::getenv("CUDA_PATH");
-        std::vector<std::string> cb_cands;
-        if (cuda_path) {
-            cb_cands.push_back(std::string(cuda_path) + "\\bin\\x64\\cublas64_13.dll");
-            cb_cands.push_back(std::string(cuda_path) + "\\bin\\cublas64_13.dll");
-        }
-        cb_cands.push_back("cublas64_13.dll");
-        cb_cands.push_back("cublas64_12.dll");
-        cb_cands.push_back("C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.3\\bin\\x64\\cublas64_13.dll");
-        cb_cands.push_back("C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.0\\bin\\x64\\cublas64_13.dll");
-        cb_cands.push_back("C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.8\\bin\\cublas64_12.dll");
-        for (const auto& c : cb_cands) {
-            hCublas = LoadLibraryA(c.c_str());
-            if (hCublas) break;
-        }
-        if (hCublas) {
-            cublasCreate_v2    = reinterpret_cast<decltype(cublasCreate_v2)>(reinterpret_cast<void*>(GetProcAddress(hCublas, "cublasCreate_v2")));
-            cublasDestroy_v2   = reinterpret_cast<decltype(cublasDestroy_v2)>(reinterpret_cast<void*>(GetProcAddress(hCublas, "cublasDestroy_v2")));
-            cublasSetStream_v2 = reinterpret_cast<decltype(cublasSetStream_v2)>(reinterpret_cast<void*>(GetProcAddress(hCublas, "cublasSetStream_v2")));
-            cublasGemmEx       = reinterpret_cast<decltype(cublasGemmEx)>(reinterpret_cast<void*>(GetProcAddress(hCublas, "cublasGemmEx")));
-            if (cublasCreate_v2 && cublasGemmEx && cublasCreate_v2(&cublas) == 0) {
-                if (cublasSetStream_v2) cublasSetStream_v2(cublas, stream_main);
-                has_cublas = true;
-            }
-        }
-        return has_cublas;
-    }
-
-    // Row-major Y[B, M_total] sub-block [0..B, row_off..row_off+M_tile] = X_fp16[B, K] @ W_fp16[M_tile, K]^T
-    void gemm_f16_f32_tc(CUdeviceptr d_w_f16, CUdeviceptr d_x_f16, CUdeviceptr d_y_f32,
-                         int M_tile, int B, int K, int M_total, int row_off, float beta = 0.0f) {
-        float alpha = 1.0f;
-        CUdeviceptr y_ptr = d_y_f32 + (size_t)row_off * 4;
-        cublasStatus_t st = cublasGemmEx(
-            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-            M_tile, B, K,
-            &alpha,
-            reinterpret_cast<const void*>(d_w_f16), CUDA_R_16F, K,
-            reinterpret_cast<const void*>(d_x_f16), CUDA_R_16F, K,
-            &beta,
-            reinterpret_cast<void*>(y_ptr), CUDA_R_32F, M_total,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        if (st != 0) throw std::runtime_error("cublasGemmEx failed: " + std::to_string(st));
-    }
-
-    // Same as above, writing FP16 output (FP32 accumulate -> FP16 output, halves scratch VRAM & doubles BW!)
-    void gemm_f16_f16_tc(CUdeviceptr d_w_f16, CUdeviceptr d_x_f16, CUdeviceptr d_y_f16,
-                         int M_tile, int B, int K, int M_total, int row_off, float beta = 0.0f) {
-        float alpha = 1.0f;
-        CUdeviceptr y_ptr = d_y_f16 + (size_t)row_off * 2;
-        cublasStatus_t st = cublasGemmEx(
-            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-            M_tile, B, K,
-            &alpha,
-            reinterpret_cast<const void*>(d_w_f16), CUDA_R_16F, K,
-            reinterpret_cast<const void*>(d_x_f16), CUDA_R_16F, K,
-            &beta,
-            reinterpret_cast<void*>(y_ptr), CUDA_R_16F, M_total,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        if (st != 0) throw std::runtime_error("cublasGemmEx(f16) failed: " + std::to_string(st));
     }
 
     void compile_kernels(const char* src, const std::vector<std::string>& func_names) {

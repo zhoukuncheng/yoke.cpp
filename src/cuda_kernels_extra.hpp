@@ -1140,7 +1140,12 @@ extern "C" __global__ void qwen35_res_and_next_q8(
 
     if (d_wait_flag && tid == 0) {
         int target = *d_seq + wait_off;
-        while (*d_wait_flag < target) {}
+        unsigned long long t0 = clock64();
+        while (true) {
+            int fv = *d_wait_flag;
+            if (fv >= target || fv < 0) break;
+            if (clock64() - t0 > 15000000000ULL) break; // ~10s watchdog prevents GPU TDR deadlock
+        }
         __threadfence_system();
     }
     __syncthreads();

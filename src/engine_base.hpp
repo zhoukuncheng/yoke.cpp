@@ -154,7 +154,6 @@ struct EngineStats {
     size_t nvme_mem_bytes = 0;
     size_t vram_free_bytes = 0;
     size_t vram_total_bytes = 0;
-    bool has_cublas = false;
     std::string gpu_name;
     std::string igpu_name;
     std::string nvme_label;

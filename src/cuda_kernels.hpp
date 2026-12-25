@@ -1459,10 +1459,15 @@ extern "C" __global__ void post_norm_residual_and_next_q8(
     int warp = tid >> 5;
     int lane = tid & 31;
 
-    // 1. Optional zero-latency GPU wait for AMD 680M partial result in pinned DDR5!
+    // 1. Optional zero-latency GPU wait for iGPU partial result in mapped host memory (with abort sentinel + watchdog!)
     if (d_wait_flag && tid == 0) {
         int target = *d_seq + wait_off;
-        while (*d_wait_flag < target) {}
+        unsigned long long t0 = clock64();
+        while (true) {
+            int fv = *d_wait_flag;
+            if (fv >= target || fv < 0) break;
+            if (clock64() - t0 > 15000000000ULL) break; // ~10s watchdog prevents GPU TDR deadlock
+        }
         __threadfence_system();
     }
     __syncthreads();

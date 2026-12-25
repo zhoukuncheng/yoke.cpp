@@ -5,6 +5,11 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+using SOCKET = int;
 #endif
 
 #include <cstdio>
@@ -489,6 +494,20 @@ public:
         return out;
     }
 
+    static bool resolve_ipv4_host(const std::string& host, uint32_t& out_ip_net) {
+        if (host == "0.0.0.0") {
+            out_ip_net = INADDR_ANY;
+            return true;
+        }
+        std::string h = (host.empty() || host == "localhost") ? "127.0.0.1" : host;
+        in_addr a{};
+        if (::inet_pton(AF_INET, h.c_str(), &a) != 1) {
+            return false;
+        }
+        out_ip_net = a.s_addr;
+        return true;
+    }
+
     static bool send_all(SOCKET sock, const char* data, size_t len) {
         size_t sent = 0;
         while (sent < len) {
@@ -680,8 +699,10 @@ public:
         }
         if (prefix_hit == 0) {
             eng->reset_state();
-            kv_cached_tokens.clear();
         }
+        // Invalidate cache BEFORE modifying VRAM KV state so mid-stream disconnect or exception
+        // can NEVER leave stale kv_cached_tokens pointing to another session's overwritten KV!
+        kv_cached_tokens.clear();
         std::vector<int> eval_toks(prompt_toks.begin() + prefix_hit, prompt_toks.end());
 
         if (stream) {
@@ -892,10 +913,16 @@ public:
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons((u_short)port);
-        if (host.empty() || host == "0.0.0.0") {
-            addr.sin_addr.s_addr = INADDR_ANY;
-        } else {
-            ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+        uint32_t bind_ip = 0;
+        if (!resolve_ipv4_host(host, bind_ip)) {
+            ::closesocket(srv);
+            WSACleanup();
+            throw std::runtime_error("Invalid IPv4 --host address: '" + host +
+                                     "' (use 127.0.0.1, localhost, or 0.0.0.0)");
+        }
+        addr.sin_addr.s_addr = bind_ip;
+        if (bind_ip == INADDR_ANY) {
+            std::fprintf(stderr, "[Yoke Server] Warning: binding to 0.0.0.0 exposes unauthenticated API on all network interfaces.\n");
         }
         if (::bind(srv, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
             ::closesocket(srv);

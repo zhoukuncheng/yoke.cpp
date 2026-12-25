@@ -815,30 +815,44 @@ public:
         return m;
     }
 
+    static void cl_check(cl_int err, const char* where) {
+        if (err != 0) {
+            throw std::runtime_error(std::string("OpenCL error ") + std::to_string(err) + " at " + where);
+        }
+    }
+
+    void read_buf(cl_mem buf, void* dst, size_t bytes, bool blocking = true) {
+        cl_check(clEnqueueReadBuffer(queue, buf, blocking ? 1 : 0, 0, bytes, dst, 0, nullptr, nullptr), "clEnqueueReadBuffer");
+    }
+
+    void write_buf(cl_mem buf, const void* src, size_t bytes, bool blocking = true) {
+        cl_check(clEnqueueWriteBuffer(queue, buf, blocking ? 1 : 0, 0, bytes, src, 0, nullptr, nullptr), "clEnqueueWriteBuffer");
+    }
+
     void run_ffn_slice(cl_mem w_gate, cl_mem w_up, cl_mem w_down,
                        cl_mem x_in, cl_mem mid_buf, cl_mem y_out,
                        int M_igpu, int n_embd) {
         // 1. Fused Gate + Up + GeGLU -> mid_buf[M_igpu]
-        clSetKernelArg(krn_geglu, 0, sizeof(cl_mem), &w_gate);
-        clSetKernelArg(krn_geglu, 1, sizeof(cl_mem), &w_up);
-        clSetKernelArg(krn_geglu, 2, sizeof(cl_mem), &x_in);
-        clSetKernelArg(krn_geglu, 3, sizeof(cl_mem), &mid_buf);
-        clSetKernelArg(krn_geglu, 4, sizeof(int), &M_igpu);
-        clSetKernelArg(krn_geglu, 5, sizeof(int), &n_embd);
+        cl_check(clSetKernelArg(krn_geglu, 0, sizeof(cl_mem), &w_gate), "geglu arg0");
+        cl_check(clSetKernelArg(krn_geglu, 1, sizeof(cl_mem), &w_up), "geglu arg1");
+        cl_check(clSetKernelArg(krn_geglu, 2, sizeof(cl_mem), &x_in), "geglu arg2");
+        cl_check(clSetKernelArg(krn_geglu, 3, sizeof(cl_mem), &mid_buf), "geglu arg3");
+        cl_check(clSetKernelArg(krn_geglu, 4, sizeof(int), &M_igpu), "geglu arg4");
+        cl_check(clSetKernelArg(krn_geglu, 5, sizeof(int), &n_embd), "geglu arg5");
         size_t g1 = (size_t)((M_igpu + 1) / 2) * 64;
         size_t l1 = 64;
-        clEnqueueNDRangeKernel(queue, krn_geglu, 1, nullptr, &g1, &l1, 0, nullptr, nullptr);
+        cl_check(clEnqueueNDRangeKernel(queue, krn_geglu, 1, nullptr, &g1, &l1, 0, nullptr, nullptr), "enqueue igpu_ffn_geglu");
 
         // 2. W_down @ mid_buf -> y_out[n_embd] (shared pinned host memory!)
-        clSetKernelArg(krn_gemv, 0, sizeof(cl_mem), &w_down);
-        clSetKernelArg(krn_gemv, 1, sizeof(cl_mem), &mid_buf);
-        clSetKernelArg(krn_gemv, 2, sizeof(cl_mem), &y_out);
-        clSetKernelArg(krn_gemv, 3, sizeof(int), &n_embd);
-        clSetKernelArg(krn_gemv, 4, sizeof(int), &M_igpu);
+        cl_check(clSetKernelArg(krn_gemv, 0, sizeof(cl_mem), &w_down), "gemv arg0");
+        cl_check(clSetKernelArg(krn_gemv, 1, sizeof(cl_mem), &mid_buf), "gemv arg1");
+        cl_check(clSetKernelArg(krn_gemv, 2, sizeof(cl_mem), &y_out), "gemv arg2");
+        cl_check(clSetKernelArg(krn_gemv, 3, sizeof(int), &n_embd), "gemv arg3");
+        cl_check(clSetKernelArg(krn_gemv, 4, sizeof(int), &M_igpu), "gemv arg4");
         size_t g2 = (size_t)((n_embd + 1) / 2) * 64;
-        clEnqueueNDRangeKernel(queue, krn_gemv, 1, nullptr, &g2, &l1, 0, nullptr, nullptr);
+        cl_check(clEnqueueNDRangeKernel(queue, krn_gemv, 1, nullptr, &g2, &l1, 0, nullptr, nullptr), "enqueue igpu_gemv");
 
-        clFlush(queue);
+        cl_check(clFlush(queue), "clFlush");
     }
 
     void launch_lm_head_slice(cl_mem w_lm, cl_mem x_in, cl_mem grp_v, cl_mem grp_i,
@@ -846,70 +860,70 @@ public:
                               cl_mem y_logits = nullptr) {
         cl_mem y_buf = y_logits ? y_logits : dummy_y_;
         int write_y = y_logits ? 1 : 0;
-        clSetKernelArg(krn_lm_head, 0, sizeof(cl_mem), &w_lm);
-        clSetKernelArg(krn_lm_head, 1, sizeof(cl_mem), &x_in);
-        clSetKernelArg(krn_lm_head, 2, sizeof(cl_mem), &grp_v);
-        clSetKernelArg(krn_lm_head, 3, sizeof(cl_mem), &grp_i);
-        clSetKernelArg(krn_lm_head, 4, sizeof(cl_mem), &y_buf);
-        clSetKernelArg(krn_lm_head, 5, sizeof(int), &M_igpu);
-        clSetKernelArg(krn_lm_head, 6, sizeof(int), &n_embd);
-        clSetKernelArg(krn_lm_head, 7, sizeof(int), &row_offset);
-        clSetKernelArg(krn_lm_head, 8, sizeof(float), &softcap);
-        clSetKernelArg(krn_lm_head, 9, sizeof(int), &write_y);
+        cl_check(clSetKernelArg(krn_lm_head, 0, sizeof(cl_mem), &w_lm), "lm arg0");
+        cl_check(clSetKernelArg(krn_lm_head, 1, sizeof(cl_mem), &x_in), "lm arg1");
+        cl_check(clSetKernelArg(krn_lm_head, 2, sizeof(cl_mem), &grp_v), "lm arg2");
+        cl_check(clSetKernelArg(krn_lm_head, 3, sizeof(cl_mem), &grp_i), "lm arg3");
+        cl_check(clSetKernelArg(krn_lm_head, 4, sizeof(cl_mem), &y_buf), "lm arg4");
+        cl_check(clSetKernelArg(krn_lm_head, 5, sizeof(int), &M_igpu), "lm arg5");
+        cl_check(clSetKernelArg(krn_lm_head, 6, sizeof(int), &n_embd), "lm arg6");
+        cl_check(clSetKernelArg(krn_lm_head, 7, sizeof(int), &row_offset), "lm arg7");
+        cl_check(clSetKernelArg(krn_lm_head, 8, sizeof(float), &softcap), "lm arg8");
+        cl_check(clSetKernelArg(krn_lm_head, 9, sizeof(int), &write_y), "lm arg9");
         size_t g = (size_t)((M_igpu + 1) / 2) * 64;
         size_t l = 64;
-        clEnqueueNDRangeKernel(queue, krn_lm_head, 1, nullptr, &g, &l, 0, nullptr, nullptr);
-        clFlush(queue);
+        cl_check(clEnqueueNDRangeKernel(queue, krn_lm_head, 1, nullptr, &g, &l, 0, nullptr, nullptr), "enqueue igpu_lm_head_q4k");
+        cl_check(clFlush(queue), "clFlush");
     }
 
     void run_ffn_slice_swiglu(cl_mem w_gate, cl_mem w_up, cl_mem w_down, bool down_is_q5k,
                               cl_mem x_in, cl_mem mid_buf, cl_mem y_out,
                               int M_igpu, int n_embd) {
-        clSetKernelArg(krn_swiglu, 0, sizeof(cl_mem), &w_gate);
-        clSetKernelArg(krn_swiglu, 1, sizeof(cl_mem), &w_up);
-        clSetKernelArg(krn_swiglu, 2, sizeof(cl_mem), &x_in);
-        clSetKernelArg(krn_swiglu, 3, sizeof(cl_mem), &mid_buf);
-        clSetKernelArg(krn_swiglu, 4, sizeof(int), &M_igpu);
-        clSetKernelArg(krn_swiglu, 5, sizeof(int), &n_embd);
+        cl_check(clSetKernelArg(krn_swiglu, 0, sizeof(cl_mem), &w_gate), "swiglu arg0");
+        cl_check(clSetKernelArg(krn_swiglu, 1, sizeof(cl_mem), &w_up), "swiglu arg1");
+        cl_check(clSetKernelArg(krn_swiglu, 2, sizeof(cl_mem), &x_in), "swiglu arg2");
+        cl_check(clSetKernelArg(krn_swiglu, 3, sizeof(cl_mem), &mid_buf), "swiglu arg3");
+        cl_check(clSetKernelArg(krn_swiglu, 4, sizeof(int), &M_igpu), "swiglu arg4");
+        cl_check(clSetKernelArg(krn_swiglu, 5, sizeof(int), &n_embd), "swiglu arg5");
         size_t g1 = (size_t)((M_igpu + 1) / 2) * 64;
         size_t l1 = 64;
-        clEnqueueNDRangeKernel(queue, krn_swiglu, 1, nullptr, &g1, &l1, 0, nullptr, nullptr);
+        cl_check(clEnqueueNDRangeKernel(queue, krn_swiglu, 1, nullptr, &g1, &l1, 0, nullptr, nullptr), "enqueue igpu_ffn_swiglu");
 
         cl_kernel kd = down_is_q5k ? krn_gemv_q5k : krn_gemv;
-        clSetKernelArg(kd, 0, sizeof(cl_mem), &w_down);
-        clSetKernelArg(kd, 1, sizeof(cl_mem), &mid_buf);
-        clSetKernelArg(kd, 2, sizeof(cl_mem), &y_out);
-        clSetKernelArg(kd, 3, sizeof(int), &n_embd);
-        clSetKernelArg(kd, 4, sizeof(int), &M_igpu);
+        cl_check(clSetKernelArg(kd, 0, sizeof(cl_mem), &w_down), "down arg0");
+        cl_check(clSetKernelArg(kd, 1, sizeof(cl_mem), &mid_buf), "down arg1");
+        cl_check(clSetKernelArg(kd, 2, sizeof(cl_mem), &y_out), "down arg2");
+        cl_check(clSetKernelArg(kd, 3, sizeof(int), &n_embd), "down arg3");
+        cl_check(clSetKernelArg(kd, 4, sizeof(int), &M_igpu), "down arg4");
         size_t g2 = (size_t)((n_embd + 1) / 2) * 64;
-        clEnqueueNDRangeKernel(queue, kd, 1, nullptr, &g2, &l1, 0, nullptr, nullptr);
-        clFlush(queue);
+        cl_check(clEnqueueNDRangeKernel(queue, kd, 1, nullptr, &g2, &l1, 0, nullptr, nullptr), "enqueue igpu_down");
+        cl_check(clFlush(queue), "clFlush");
     }
 
     void run_moe_expert_swiglu(cl_mem w_gate, cl_mem w_up, cl_mem w_down,
                                cl_mem x_in, cl_mem mid_buf, cl_mem y_out,
                                int n_ff_exp, int n_embd, float scale, bool accumulate) {
-        clSetKernelArg(krn_swiglu, 0, sizeof(cl_mem), &w_gate);
-        clSetKernelArg(krn_swiglu, 1, sizeof(cl_mem), &w_up);
-        clSetKernelArg(krn_swiglu, 2, sizeof(cl_mem), &x_in);
-        clSetKernelArg(krn_swiglu, 3, sizeof(cl_mem), &mid_buf);
-        clSetKernelArg(krn_swiglu, 4, sizeof(int), &n_ff_exp);
-        clSetKernelArg(krn_swiglu, 5, sizeof(int), &n_embd);
+        cl_check(clSetKernelArg(krn_swiglu, 0, sizeof(cl_mem), &w_gate), "moe swiglu arg0");
+        cl_check(clSetKernelArg(krn_swiglu, 1, sizeof(cl_mem), &w_up), "moe swiglu arg1");
+        cl_check(clSetKernelArg(krn_swiglu, 2, sizeof(cl_mem), &x_in), "moe swiglu arg2");
+        cl_check(clSetKernelArg(krn_swiglu, 3, sizeof(cl_mem), &mid_buf), "moe swiglu arg3");
+        cl_check(clSetKernelArg(krn_swiglu, 4, sizeof(int), &n_ff_exp), "moe swiglu arg4");
+        cl_check(clSetKernelArg(krn_swiglu, 5, sizeof(int), &n_embd), "moe swiglu arg5");
         size_t g1 = (size_t)((n_ff_exp + 1) / 2) * 64;
         size_t l1 = 64;
-        clEnqueueNDRangeKernel(queue, krn_swiglu, 1, nullptr, &g1, &l1, 0, nullptr, nullptr);
+        cl_check(clEnqueueNDRangeKernel(queue, krn_swiglu, 1, nullptr, &g1, &l1, 0, nullptr, nullptr), "enqueue moe_swiglu");
 
         int acc_i = accumulate ? 1 : 0;
-        clSetKernelArg(krn_gemv_scaled, 0, sizeof(cl_mem), &w_down);
-        clSetKernelArg(krn_gemv_scaled, 1, sizeof(cl_mem), &mid_buf);
-        clSetKernelArg(krn_gemv_scaled, 2, sizeof(cl_mem), &y_out);
-        clSetKernelArg(krn_gemv_scaled, 3, sizeof(int), &n_embd);
-        clSetKernelArg(krn_gemv_scaled, 4, sizeof(int), &n_ff_exp);
-        clSetKernelArg(krn_gemv_scaled, 5, sizeof(float), &scale);
-        clSetKernelArg(krn_gemv_scaled, 6, sizeof(int), &acc_i);
+        cl_check(clSetKernelArg(krn_gemv_scaled, 0, sizeof(cl_mem), &w_down), "moe down arg0");
+        cl_check(clSetKernelArg(krn_gemv_scaled, 1, sizeof(cl_mem), &mid_buf), "moe down arg1");
+        cl_check(clSetKernelArg(krn_gemv_scaled, 2, sizeof(cl_mem), &y_out), "moe down arg2");
+        cl_check(clSetKernelArg(krn_gemv_scaled, 3, sizeof(int), &n_embd), "moe down arg3");
+        cl_check(clSetKernelArg(krn_gemv_scaled, 4, sizeof(int), &n_ff_exp), "moe down arg4");
+        cl_check(clSetKernelArg(krn_gemv_scaled, 5, sizeof(float), &scale), "moe down arg5");
+        cl_check(clSetKernelArg(krn_gemv_scaled, 6, sizeof(int), &acc_i), "moe down arg6");
         size_t g2 = (size_t)((n_embd + 1) / 2) * 64;
-        clEnqueueNDRangeKernel(queue, krn_gemv_scaled, 1, nullptr, &g2, &l1, 0, nullptr, nullptr);
-        clFlush(queue);
+        cl_check(clEnqueueNDRangeKernel(queue, krn_gemv_scaled, 1, nullptr, &g2, &l1, 0, nullptr, nullptr), "enqueue moe_down");
+        cl_check(clFlush(queue), "clFlush");
     }
 
     void launch_lm_head_slice_q6k(cl_mem w_ql, cl_mem w_qh, cl_mem w_sc, cl_mem w_d,
@@ -918,25 +932,25 @@ public:
                                   cl_mem y_logits = nullptr) {
         cl_mem y_buf = y_logits ? y_logits : dummy_y_;
         int write_y = y_logits ? 1 : 0;
-        clSetKernelArg(krn_lm_head_q6k, 0, sizeof(cl_mem), &w_ql);
-        clSetKernelArg(krn_lm_head_q6k, 1, sizeof(cl_mem), &w_qh);
-        clSetKernelArg(krn_lm_head_q6k, 2, sizeof(cl_mem), &w_sc);
-        clSetKernelArg(krn_lm_head_q6k, 3, sizeof(cl_mem), &w_d);
-        clSetKernelArg(krn_lm_head_q6k, 4, sizeof(cl_mem), &x_in);
-        clSetKernelArg(krn_lm_head_q6k, 5, sizeof(cl_mem), &grp_v);
-        clSetKernelArg(krn_lm_head_q6k, 6, sizeof(cl_mem), &grp_i);
-        clSetKernelArg(krn_lm_head_q6k, 7, sizeof(cl_mem), &y_buf);
-        clSetKernelArg(krn_lm_head_q6k, 8, sizeof(int), &M_igpu);
-        clSetKernelArg(krn_lm_head_q6k, 9, sizeof(int), &n_embd);
-        clSetKernelArg(krn_lm_head_q6k, 10, sizeof(int), &row_offset);
-        clSetKernelArg(krn_lm_head_q6k, 11, sizeof(int), &write_y);
+        cl_check(clSetKernelArg(krn_lm_head_q6k, 0, sizeof(cl_mem), &w_ql), "q6k lm arg0");
+        cl_check(clSetKernelArg(krn_lm_head_q6k, 1, sizeof(cl_mem), &w_qh), "q6k lm arg1");
+        cl_check(clSetKernelArg(krn_lm_head_q6k, 2, sizeof(cl_mem), &w_sc), "q6k lm arg2");
+        cl_check(clSetKernelArg(krn_lm_head_q6k, 3, sizeof(cl_mem), &w_d), "q6k lm arg3");
+        cl_check(clSetKernelArg(krn_lm_head_q6k, 4, sizeof(cl_mem), &x_in), "q6k lm arg4");
+        cl_check(clSetKernelArg(krn_lm_head_q6k, 5, sizeof(cl_mem), &grp_v), "q6k lm arg5");
+        cl_check(clSetKernelArg(krn_lm_head_q6k, 6, sizeof(cl_mem), &grp_i), "q6k lm arg6");
+        cl_check(clSetKernelArg(krn_lm_head_q6k, 7, sizeof(cl_mem), &y_buf), "q6k lm arg7");
+        cl_check(clSetKernelArg(krn_lm_head_q6k, 8, sizeof(int), &M_igpu), "q6k lm arg8");
+        cl_check(clSetKernelArg(krn_lm_head_q6k, 9, sizeof(int), &n_embd), "q6k lm arg9");
+        cl_check(clSetKernelArg(krn_lm_head_q6k, 10, sizeof(int), &row_offset), "q6k lm arg10");
+        cl_check(clSetKernelArg(krn_lm_head_q6k, 11, sizeof(int), &write_y), "q6k lm arg11");
         size_t g = (size_t)((M_igpu + 1) / 2) * 64;
         size_t l = 64;
-        clEnqueueNDRangeKernel(queue, krn_lm_head_q6k, 1, nullptr, &g, &l, 0, nullptr, nullptr);
-        clFlush(queue);
+        cl_check(clEnqueueNDRangeKernel(queue, krn_lm_head_q6k, 1, nullptr, &g, &l, 0, nullptr, nullptr), "enqueue igpu_lm_head_q6k");
+        cl_check(clFlush(queue), "clFlush");
     }
 
-    void finish() { clFinish(queue); }
+    void finish() { cl_check(clFinish(queue), "clFinish"); }
 };
 
 } // namespace yoke

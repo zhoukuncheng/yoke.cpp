@@ -8,6 +8,7 @@
 #include <vector>
 #include <unordered_map>
 #include <list>
+#include <queue>
 #include <stdexcept>
 #include <algorithm>
 #include <memory>
@@ -17,6 +18,11 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+inline int yoke_fseek64(FILE* fp, int64_t off, int origin) { return _fseeki64(fp, off, origin); }
+inline int64_t yoke_ftell64(FILE* fp) { return _ftelli64(fp); }
+#else
+inline int yoke_fseek64(FILE* fp, int64_t off, int origin) { return fseeko(fp, (off_t)off, origin); }
+inline int64_t yoke_ftell64(FILE* fp) { return (int64_t)ftello(fp); }
 #endif
 
 namespace yoke {
@@ -106,7 +112,7 @@ struct ModelConfig {
 };
 using Gemma4Config = ModelConfig;
 
-// Fast direct file reader (zero OS page-cache bloat for huge tables, uses Win32 ReadFile with OVERLAPPED offset)
+// Zero-mmap on-demand file reader (Win32 ReadFile with OVERLAPPED offset / POSIX pread; avoids multi-GB mmap page-table pinning)
 class DirectFile {
 public:
     DirectFile() = default;
@@ -157,7 +163,7 @@ public:
                 throw std::runtime_error("ReadFile failed at offset " + std::to_string(off));
             }
 #else
-            std::fseek(fp_, (long)off, SEEK_SET);
+            yoke_fseek64(fp_, (int64_t)off, SEEK_SET);
             if (std::fread(p, 1, chunk, fp_) != chunk) throw std::runtime_error("fread failed");
 #endif
             p += chunk;
@@ -330,54 +336,282 @@ public:
         return out;
     }
 
-    // Encode text segment (no special token splitting) using BPE merges
-    void encode_plain(const std::string& text, std::vector<int>& out) const {
-        if (text.empty()) return;
-        if (model_type == "gpt2") {
-            // Pre-split into words (spaces attached to following word) for fast, accurate Qwen/GPT-2 BPE!
-            std::vector<std::string> pieces;
-            size_t i = 0;
-            while (i < text.size()) {
-                size_t j = i;
-                if (text[j] == '\n' || text[j] == '\r') {
-                    while (j < text.size() && (text[j] == '\n' || text[j] == '\r')) j++;
-                } else {
-                    if (text[j] == ' ') j++;
-                    if (j < text.size()) {
-                        unsigned char c = (unsigned char)text[j];
-                        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-                            while (j < text.size() && (((unsigned char)text[j] >= 'A' && (unsigned char)text[j] <= 'Z') ||
-                                                       ((unsigned char)text[j] >= 'a' && (unsigned char)text[j] <= 'z'))) j++;
-                        } else if (c >= '0' && c <= '9') {
-                            j++; // Qwen splits digits 1-by-1
-                        } else if (c >= 0x80) {
-                            // UTF-8 multi-byte char (e.g. CJK)
-                            size_t cl = ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : 4;
-                            j = std::min(text.size(), j + cl);
-                        } else {
-                            j++;
-                        }
+    // Decode one UTF-8 codepoint at `pos`; advances `len` to byte count (1..4)
+    static uint32_t decode_utf8_cp(const std::string& s, size_t pos, size_t& len) {
+        uint8_t c = (uint8_t)s[pos];
+        if ((c & 0x80) == 0) { len = 1; return c; }
+        if ((c & 0xE0) == 0xC0 && pos + 1 < s.size()) {
+            len = 2;
+            return ((uint32_t)(c & 0x1F) << 6) | ((uint8_t)s[pos + 1] & 0x3F);
+        }
+        if ((c & 0xF0) == 0xE0 && pos + 2 < s.size()) {
+            len = 3;
+            return ((uint32_t)(c & 0x0F) << 12) | (((uint8_t)s[pos + 1] & 0x3F) << 6) | ((uint8_t)s[pos + 2] & 0x3F);
+        }
+        if ((c & 0xF8) == 0xF0 && pos + 3 < s.size()) {
+            len = 4;
+            return ((uint32_t)(c & 0x07) << 18) | (((uint8_t)s[pos + 1] & 0x3F) << 12) |
+                   (((uint8_t)s[pos + 2] & 0x3F) << 6) | ((uint8_t)s[pos + 3] & 0x3F);
+        }
+        len = 1;
+        return c;
+    }
+
+    static bool is_unicode_letter(uint32_t cp) {
+        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+        if (cp < 0x80) return false;
+        if ((cp >= 0x00C0 && cp <= 0x00FF) && cp != 0x00D7 && cp != 0x00F7) return true;
+        if (cp >= 0x0100 && cp <= 0x024F) return true; // Latin Extended
+        if (cp >= 0x0370 && cp <= 0x052F) return true; // Greek & Cyrillic
+        if (cp >= 0x0531 && cp <= 0x06FF) return true; // Armenian, Hebrew, Arabic
+        if (cp >= 0x0900 && cp <= 0x109F) return true; // Indic & SE Asian
+        if (cp >= 0x1100 && cp <= 0x11FF) return true; // Hangul Jamo
+        if (cp >= 0x1E00 && cp <= 0x1FFF) return true; // Latin Extended Additional
+        if (cp >= 0x3041 && cp <= 0x3096) return true; // Hiragana
+        if ((cp >= 0x30A1 && cp <= 0x30FA) || (cp >= 0x30FC && cp <= 0x30FF)) return true; // Katakana
+        if (cp >= 0x3105 && cp <= 0x312F) return true; // Bopomofo
+        if (cp >= 0x3400 && cp <= 0x4DBF) return true; // CJK Ext A
+        if (cp >= 0x4E00 && cp <= 0x9FFF) return true; // CJK Unified Ideographs
+        if (cp >= 0xAC00 && cp <= 0xD7A3) return true; // Hangul Syllables
+        if (cp >= 0xF900 && cp <= 0xFAFF) return true; // CJK Compatibility Ideographs
+        if ((cp >= 0xFF21 && cp <= 0xFF3A) || (cp >= 0xFF41 && cp <= 0xFF5A) ||
+            (cp >= 0xFF66 && cp <= 0xFFDC)) return true; // Fullwidth/Halfwidth letters
+        if (cp >= 0x20000 && cp <= 0x323AF) return true; // CJK Ext B-I
+        return false;
+    }
+
+    static bool is_unicode_number(uint32_t cp) {
+        return (cp >= '0' && cp <= '9') || (cp >= 0xFF10 && cp <= 0xFF19);
+    }
+
+    static bool is_unicode_space(uint32_t cp) {
+        return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v' ||
+               cp == 0x00A0 || cp == 0x3000 || (cp >= 0x2000 && cp <= 0x200B);
+    }
+
+    // O(n log n) Min-Heap + Doubly-Linked List BPE merge (deterministic left-to-right tie-breaking)
+    void run_bpe_heap(std::vector<std::string>& syms) const {
+        const int n = (int)syms.size();
+        if (n < 2 || merge_rank.empty()) return;
+
+        struct BpeNode {
+            std::string text;
+            int prev = -1;
+            int next = -1;
+            int ver = 0;
+            bool alive = true;
+        };
+        struct BpeCand {
+            int rank;
+            int left;
+            int right;
+            int ver_l;
+            int ver_r;
+            bool operator>(const BpeCand& o) const {
+                return (rank != o.rank) ? (rank > o.rank) : (left > o.left);
+            }
+        };
+
+        std::vector<BpeNode> nodes(n);
+        for (int i = 0; i < n; ++i) {
+            nodes[i].text = std::move(syms[i]);
+            nodes[i].prev = i - 1;
+            nodes[i].next = (i + 1 < n) ? (i + 1) : -1;
+        }
+
+        std::priority_queue<BpeCand, std::vector<BpeCand>, std::greater<BpeCand>> pq;
+        std::string key;
+        auto try_push = [&](int l, int r) {
+            if (l < 0 || r < 0) return;
+            key.clear();
+            key.reserve(nodes[l].text.size() + 1 + nodes[r].text.size());
+            key.append(nodes[l].text);
+            key.push_back(' ');
+            key.append(nodes[r].text);
+            auto it = merge_rank.find(key);
+            if (it != merge_rank.end()) {
+                pq.push({it->second, l, r, nodes[l].ver, nodes[r].ver});
+            }
+        };
+
+        for (int i = 0; i + 1 < n; ++i) try_push(i, i + 1);
+
+        while (!pq.empty()) {
+            BpeCand c = pq.top();
+            pq.pop();
+            BpeNode& nl = nodes[c.left];
+            BpeNode& nr = nodes[c.right];
+            if (!nl.alive || !nr.alive || nl.next != c.right || nl.ver != c.ver_l || nr.ver != c.ver_r) {
+                continue;
+            }
+            nl.text.append(nr.text);
+            nl.ver++;
+            int nxt = nr.next;
+            nl.next = nxt;
+            if (nxt >= 0) nodes[nxt].prev = c.left;
+            nr.alive = false;
+            try_push(nl.prev, c.left);
+            try_push(c.left, nl.next);
+        }
+
+        syms.clear();
+        for (int cur = 0; cur >= 0; cur = nodes[cur].next) {
+            if (nodes[cur].alive) syms.push_back(std::move(nodes[cur].text));
+        }
+    }
+
+    // Qwen2 / Qwen3 / Qwen3.5 / Qwen3.6 regex pre-tokenizer:
+    // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    static void pretokenize_qwen(const std::string& text, std::vector<std::string>& pieces) {
+        const size_t n = text.size();
+        size_t i = 0;
+        auto tolower_ascii = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; };
+
+        while (i < n) {
+            // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+            if (text[i] == '\'' && i + 1 < n) {
+                char c1 = tolower_ascii(text[i + 1]);
+                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                    pieces.push_back(text.substr(i, 2));
+                    i += 2;
+                    continue;
+                }
+                if (i + 2 < n) {
+                    char c2 = tolower_ascii(text[i + 2]);
+                    if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                        pieces.push_back(text.substr(i, 3));
+                        i += 3;
+                        continue;
                     }
+                }
+            }
+
+            size_t len0 = 0;
+            uint32_t cp0 = decode_utf8_cp(text, i, len0);
+
+            // Branch 2: [^\r\n\p{L}\p{N}]?\p{L}+
+            if (is_unicode_letter(cp0)) {
+                size_t j = i + len0;
+                while (j < n) {
+                    size_t l = 0;
+                    uint32_t cp = decode_utf8_cp(text, j, l);
+                    if (!is_unicode_letter(cp)) break;
+                    j += l;
                 }
                 pieces.push_back(text.substr(i, j - i));
                 i = j;
+                continue;
             }
+            if (cp0 != '\r' && cp0 != '\n' && !is_unicode_number(cp0) && i + len0 < n) {
+                size_t len1 = 0;
+                uint32_t cp1 = decode_utf8_cp(text, i + len0, len1);
+                if (is_unicode_letter(cp1)) {
+                    size_t j = i + len0 + len1;
+                    while (j < n) {
+                        size_t l = 0;
+                        uint32_t cp = decode_utf8_cp(text, j, l);
+                        if (!is_unicode_letter(cp)) break;
+                        j += l;
+                    }
+                    pieces.push_back(text.substr(i, j - i));
+                    i = j;
+                    continue;
+                }
+            }
+
+            // Branch 3: \p{N} (single digit)
+            if (is_unicode_number(cp0)) {
+                pieces.push_back(text.substr(i, len0));
+                i += len0;
+                continue;
+            }
+
+            // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
+            {
+                size_t p = i;
+                bool matched_b4 = false;
+                if (cp0 == ' ' && i + 1 < n) {
+                    size_t l1 = 0;
+                    uint32_t c1 = decode_utf8_cp(text, i + 1, l1);
+                    if (!is_unicode_space(c1) && !is_unicode_letter(c1) && !is_unicode_number(c1)) {
+                        p = i + 1 + l1;
+                        matched_b4 = true;
+                    }
+                } else if (!is_unicode_space(cp0) && !is_unicode_letter(cp0) && !is_unicode_number(cp0)) {
+                    p = i + len0;
+                    matched_b4 = true;
+                }
+                if (matched_b4) {
+                    while (p < n) {
+                        size_t l = 0;
+                        uint32_t cp = decode_utf8_cp(text, p, l);
+                        if (is_unicode_space(cp) || is_unicode_letter(cp) || is_unicode_number(cp)) break;
+                        p += l;
+                    }
+                    while (p < n && (text[p] == '\r' || text[p] == '\n')) ++p;
+                    pieces.push_back(text.substr(i, p - i));
+                    i = p;
+                    continue;
+                }
+            }
+
+            // Branch 5 / 6 / 7: whitespace (\s*[\r\n]+ | \s+(?!\S) | \s+)
+            if (is_unicode_space(cp0)) {
+                size_t j = i;
+                size_t last_nl_end = std::string::npos;
+                while (j < n) {
+                    size_t l = 0;
+                    uint32_t cp = decode_utf8_cp(text, j, l);
+                    if (!is_unicode_space(cp)) break;
+                    j += l;
+                    if (cp == '\r' || cp == '\n') last_nl_end = j;
+                }
+                // Branch 5: \s*[\r\n]+
+                if (last_nl_end != std::string::npos) {
+                    pieces.push_back(text.substr(i, last_nl_end - i));
+                    i = last_nl_end;
+                    continue;
+                }
+                // Branch 6: \s+(?!\S) -> if followed by non-space and > 1 space char, leave final space char for next token!
+                if (j < n) {
+                    // Find start of the last whitespace codepoint before j
+                    size_t prev_ws = i;
+                    size_t scan = i;
+                    while (scan < j) {
+                        size_t l = 0;
+                        decode_utf8_cp(text, scan, l);
+                        if (scan + l < j) prev_ws = scan + l;
+                        scan += l;
+                    }
+                    if (prev_ws > i) {
+                        pieces.push_back(text.substr(i, prev_ws - i));
+                        i = prev_ws;
+                        continue;
+                    }
+                }
+                // Branch 7: \s+
+                pieces.push_back(text.substr(i, j - i));
+                i = j;
+                continue;
+            }
+
+            // Fallback: single codepoint
+            pieces.push_back(text.substr(i, len0));
+            i += len0;
+        }
+    }
+
+    // Encode text segment (no special token splitting) using O(n log n) BPE merges
+    void encode_plain(const std::string& text, std::vector<int>& out) const {
+        if (text.empty()) return;
+        if (model_type == "gpt2") {
+            std::vector<std::string> pieces;
+            pretokenize_qwen(text, pieces);
             for (const auto& piece : pieces) {
                 std::vector<std::string> syms;
                 syms.reserve(piece.size());
                 for (unsigned char b : piece) syms.push_back(byte_to_utf8[b]);
-                while (syms.size() >= 2) {
-                    int best_rank = INT32_MAX, best_idx = -1;
-                    for (int k = 0; k + 1 < (int)syms.size(); ++k) {
-                        auto it = merge_rank.find(syms[k] + " " + syms[k + 1]);
-                        if (it != merge_rank.end() && it->second < best_rank) {
-                            best_rank = it->second; best_idx = k;
-                        }
-                    }
-                    if (best_idx < 0) break;
-                    syms[best_idx] += syms[best_idx + 1];
-                    syms.erase(syms.begin() + best_idx + 1);
-                }
+                run_bpe_heap(syms);
                 for (const auto& s : syms) {
                     auto it = token_to_id.find(s);
                     if (it != token_to_id.end()) out.push_back(it->second);
@@ -386,7 +620,7 @@ public:
             return;
         }
 
-        // Gemma 4 SentencePiece-style BPE
+        // Gemma 4 SentencePiece-style BPE (O(n log n) min-heap!)
         std::string norm;
         norm.reserve(text.size() * 2);
         for (unsigned char c : text) {
@@ -395,25 +629,14 @@ public:
             } else norm.push_back((char)c);
         }
         std::vector<std::string> syms;
+        syms.reserve(norm.size());
         for (size_t i = 0; i < norm.size();) {
-            unsigned char c = (unsigned char)norm[i];
-            size_t len = ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : ((c & 0xF8) == 0xF0) ? 4 : 1;
-            if (i + len > norm.size()) len = norm.size() - i;
+            size_t len = 0;
+            decode_utf8_cp(norm, i, len);
             syms.push_back(norm.substr(i, len));
             i += len;
         }
-        while (syms.size() >= 2) {
-            int best_rank = INT32_MAX, best_idx = -1;
-            for (int i = 0; i + 1 < (int)syms.size(); ++i) {
-                auto it = merge_rank.find(syms[i] + " " + syms[i + 1]);
-                if (it != merge_rank.end() && it->second < best_rank) {
-                    best_rank = it->second; best_idx = i;
-                }
-            }
-            if (best_idx < 0) break;
-            syms[best_idx] += syms[best_idx + 1];
-            syms.erase(syms.begin() + best_idx + 1);
-        }
+        run_bpe_heap(syms);
         for (const auto& s : syms) {
             auto it = token_to_id.find(s);
             if (it != token_to_id.end()) out.push_back(it->second);
@@ -518,7 +741,7 @@ public:
                 uint64_t al = read_u64();
                 static const size_t sz[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
                 if (at < 13 && sz[at] > 0) {
-                    _fseeki64(fp, (int64_t)(sz[at] * al), SEEK_CUR);
+                    yoke_fseek64(fp, (int64_t)(sz[at] * al), SEEK_CUR);
                 } else {
                     for (uint64_t i = 0; i < al; ++i) self(self, at);
                 }
@@ -634,7 +857,7 @@ public:
             tensors[ti.name] = std::move(ti);
         }
 
-        int64_t pos = _ftelli64(fp);
+        int64_t pos = yoke_ftell64(fp);
         data_offset = ((uint64_t)pos + alignment - 1) / alignment * alignment;
         fp_guard.reset();
 

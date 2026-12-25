@@ -21,6 +21,10 @@ New-Item -ItemType Directory -Force -Path "$PSScriptRoot\build" | Out-Null
 & $gpp -std=c++17 -O3 -mavx2 -mfma -fopenmp -Wall -Wextra -Wno-unused-parameter `
     -I"$PSScriptRoot\src" "$PSScriptRoot\src\main.cpp" `
     -o "$PSScriptRoot\build\yoke.exe" -lpsapi -lws2_32
-
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Write-Host "Built $PSScriptRoot\build\yoke.exe successfully!"
+
+& $gpp -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter `
+    -I"$PSScriptRoot\src" "$PSScriptRoot\tests\test_unit.cpp" `
+    -o "$PSScriptRoot\build\yoke_tests.exe" -lws2_32
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Write-Host "Built yoke.exe and yoke_tests.exe successfully!"
